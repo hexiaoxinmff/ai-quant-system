@@ -607,6 +607,15 @@ class AShareDataProvider(BaseDataProvider):
         return df[keep]
 
     def _fetch_yfinance(self, code, start, end, bs_session, is_index) -> pd.DataFrame:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(self._fetch_yfinance_impl, code, start, end, bs_session, is_index)
+                return fut.result(timeout=30)
+        except FuturesTimeout as exc:
+            raise DataSourceError(f"yfinance timeout for {code}") from exc
+
+    def _fetch_yfinance_impl(self, code, start, end, bs_session, is_index) -> pd.DataFrame:
         import yfinance as yf
 
         if is_index:
