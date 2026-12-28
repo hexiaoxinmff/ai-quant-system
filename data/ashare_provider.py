@@ -9,13 +9,23 @@
 """
 from __future__ import annotations
 
+import json
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, List, Optional
 
 import pandas as pd
 
 from data.base import BaseDataProvider, normalize_ohlcv
+from data.pit_universe import (
+    PIT_CACHE_NAME,
+    hs300_snapshot_query_dates,
+    nearby_query_dates,
+    normalize_pit_snapshots,
+    pit_union_symbols,
+    pit_universe_stats,
+)
 from data.universe import (
     LEGACY_UNIVERSE,
     OTHER_INDUSTRY,
@@ -71,14 +81,17 @@ class AShareDataProvider(BaseDataProvider):
         return default_symbols()
 
     def resolve_universe(self, universe: str = "hs300", universe_size: Optional[int] = 120,
-                         use_cache: bool = True, asof: Optional[str] = None) -> List[str]:
+                         use_cache: bool = True, asof: Optional[str] = None,
+                         start: Optional[str] = None, end: Optional[str] = None) -> List[str]:
         """解析股票池。
 
         universe:
           - legacy: 第一阶段 41 只龙头
           - expanded: 约 130 只静态扩展池
           - hs300: 优先 baostock.query_hs300_stocks()，失败则回退静态沪深 300 / 扩展列表
+          - hs300_pit: 历史时点成分股联合池（含后来被调出/退市的股票）
         universe_size: 截取前 N 只；None 或 <=0 表示不截取。
+        hs300_pit 默认使用完整联合池，避免按今日名单截取重新引入幸存者偏差。
         """
         key = (universe or "hs300").lower()
         if key in ("legacy", "default", "41"):
@@ -87,8 +100,17 @@ class AShareDataProvider(BaseDataProvider):
             symbols = expanded_symbols()
         elif key in ("hs300", "csi300", "000300"):
             symbols = self.get_hs300_symbols(use_cache=use_cache, asof=asof)
+        elif key in ("hs300_pit", "pit", "csi300_pit"):
+            pit_start = start or "2018-01-01"
+            pit_end = end or asof or "2026-12-25"
+            snaps = self.get_hs300_pit_history(start=pit_start, end=pit_end, use_cache=use_cache)
+            symbols = pit_union_symbols(snaps)
+            if universe_size is None or universe_size <= 0:
+                return symbols
+            # 显式截取时仍按历史联合池稳定排序截取，不按今日成分优先
+            return symbols[: int(universe_size)]
         else:
-            raise ValueError(f"未知股票池: {universe}，可选 legacy / expanded / hs300")
+            raise ValueError(f"未知股票池: {universe}，可选 legacy / expanded / hs300 / hs300_pit")
         preferred = expanded_symbols() if key != "legacy" else default_symbols()
         return select_universe(symbols, universe_size, preferred=preferred)
 
@@ -115,6 +137,33 @@ class AShareDataProvider(BaseDataProvider):
             self.sources_used.add("hs300 (静态回退)")
             return fallback
 
+    def get_hs300_pit_history(self, start: str = "2018-01-01", end: str = "2026-12-25",
+                              use_cache: bool = True) -> pd.DataFrame:
+        """按调样/月度时点拉取历史沪深 300 成分股快照，缓存为 Parquet。"""
+        path = self.cache_dir / PIT_CACHE_NAME
+        start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+        if use_cache and path.exists():
+            cached = normalize_pit_snapshots(pd.read_parquet(path))
+            if not cached.empty:
+                snap_min = cached["snapshot_date"].min()
+                snap_max = cached["snapshot_date"].max()
+                query_max = cached["query_date"].max() if "query_date" in cached.columns else snap_max
+                if snap_min <= start_ts + pd.Timedelta(days=20) and query_max >= end_ts - pd.Timedelta(days=20):
+                    self.sources_used.add("hs300_pit (本地缓存)")
+                    return cached
+        df = self._fetch_hs300_pit_history(start, end)
+        if df is None or df.empty:
+            raise DataSourceError("未能拉取任何历史沪深300成分股快照")
+        df.to_parquet(path, index=False)
+        self.sources_used.add("baostock hs300_pit")
+        return df
+
+    def get_hs300_pit_stats(self, start: str = "2018-01-01", end: str = "2026-12-25",
+                            use_cache: bool = True) -> dict:
+        snaps = self.get_hs300_pit_history(start, end, use_cache=use_cache)
+        latest = self.get_hs300_symbols(use_cache=use_cache, asof=end)
+        return pit_universe_stats(snaps, latest_symbols=latest)
+
     def get_industry_map(self, symbols: Iterable[str], use_cache: bool = True,
                          asof: Optional[str] = None) -> pd.Series:
         """返回 symbol -> 行业 的映射；缺失行业归为 Other。优先 baostock，失败回退静态表。"""
@@ -136,28 +185,85 @@ class AShareDataProvider(BaseDataProvider):
     # ------------------------------------------------------------------ public
     def get_daily_bars(self, symbols: Iterable[str], start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
         frames = []
-        symbols = list(symbols)
+        symbols = [to_plain_code(s) for s in symbols]
         failed = []
-        bs_session = _BaoStockSession()
-        try:
-            for i, sym in enumerate(symbols, 1):
-                try:
-                    df = self._load_symbol(to_plain_code(sym), start, end, use_cache, bs_session, is_index=False)
-                    frames.append(df)
-                except Exception as exc:  # noqa: BLE001
-                    failed.append((to_plain_code(sym), exc))
-                    if self.verbose:
-                        print(f"  [data] 跳过 {to_plain_code(sym)}: {exc}")
-                if self.verbose and (i % 10 == 0 or i == len(symbols)):
-                    print(f"  [data] 已加载 {i}/{len(symbols)} 只股票")
-        finally:
-            bs_session.close()
+        pending = []
+        for sym in symbols:
+            cached = self._read_cached_symbol(sym, start, end, use_cache, is_index=False)
+            if cached is not None:
+                frames.append(cached)
+            else:
+                pending.append(sym)
+        if self.verbose:
+            print(f"  [data] 缓存命中 {len(frames)}/{len(symbols)}，待下载 {len(pending)}")
+        if pending:
+            downloaded, pending_failed = self._download_symbols(pending, start, end, use_cache=False)
+            frames.extend(downloaded)
+            failed.extend(pending_failed)
         if not frames:
             raise DataSourceError("股票池全部下载失败: " + "; ".join(f"{c}: {e}" for c, e in failed[:5]))
         if failed and self.verbose:
             print(f"  [data] {len(failed)} 只股票下载失败，已跳过")
         out = normalize_ohlcv(pd.concat(frames, ignore_index=True))
         return out
+
+    def _download_symbols(self, symbols: List[str], start: str, end: str,
+                          use_cache: bool) -> tuple[list, list]:
+        frames, failed = [], []
+        workers = 4 if len(symbols) >= 8 else 1
+        if workers == 1:
+            return self._download_symbols_serial(symbols, start, end, use_cache)
+        if self.verbose:
+            print(f"  [data] 并行下载 {len(symbols)} 只股票，workers={workers}")
+        payloads = [(str(self.cache_dir), self.adjust, sym, start, end) for sym in symbols]
+        done = 0
+        retry = []
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_download_one_symbol, p): p[2] for p in payloads}
+            for fut in as_completed(futs):
+                code, df, err = fut.result()
+                done += 1
+                if df is not None and len(df):
+                    frames.append(df)
+                    self.sources_used.add("baostock")
+                else:
+                    retry.append(code)
+                    if self.verbose:
+                        print(f"  [data] 并行下载失败 {code}: {err}")
+                if self.verbose and (done % 10 == 0 or done == len(symbols)):
+                    print(f"  [data] 已下载 {done}/{len(symbols)} 只股票")
+        if retry:
+            extra, extra_failed = self._download_symbols_serial(retry, start, end, use_cache=True)
+            frames.extend(extra)
+            failed.extend(extra_failed)
+        return frames, failed
+
+    def _download_symbols_serial(self, symbols: List[str], start: str, end: str,
+                                 use_cache: bool) -> tuple[list, list]:
+        frames, failed = [], []
+        bs_session = _BaoStockSession()
+        try:
+            for i, sym in enumerate(symbols, 1):
+                last_exc = None
+                for attempt in range(1, 4):
+                    try:
+                        df = self._load_symbol(sym, start, end, use_cache, bs_session, is_index=False)
+                        frames.append(df)
+                        last_exc = None
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        bs_session.close()
+                        time.sleep(min(2 * attempt, 6))
+                if last_exc is not None:
+                    failed.append((sym, last_exc))
+                    if self.verbose:
+                        print(f"  [data] 跳过 {sym}: {last_exc}")
+                if self.verbose and (i % 10 == 0 or i == len(symbols)):
+                    print(f"  [data] 已下载 {i}/{len(symbols)} 只股票")
+        finally:
+            bs_session.close()
+        return frames, failed
 
     def get_benchmark(self, symbol: str = "H00300", start: str = "2023-01-01", end: str = "2026-12-25",
                       use_cache: bool = True) -> pd.DataFrame:
@@ -274,21 +380,60 @@ class AShareDataProvider(BaseDataProvider):
     def _fetch_hs300(self, asof: Optional[str] = None) -> pd.DataFrame:
         session = _BaoStockSession()
         try:
-            bs = session.get()
-            rs = bs.query_hs300_stocks(date=asof or "")
-            if rs.error_code != "0":
-                raise DataSourceError(f"baostock hs300 error {rs.error_code}: {rs.error_msg}")
-            rows = []
-            while rs.next():
-                rows.append(rs.get_row_data())
-            df = pd.DataFrame(rows, columns=rs.fields)
-            if df.empty:
-                return df
-            df["symbol"] = df["code"].map(to_plain_code)
-            keep = [c for c in ["updateDate", "code", "code_name", "symbol"] if c in df.columns]
-            return df[keep].drop_duplicates("symbol")
+            return self._query_hs300_on_session(session, asof=asof)
         finally:
             session.close()
+
+    def _query_hs300_on_session(self, session: "_BaoStockSession", asof: Optional[str] = None) -> pd.DataFrame:
+        bs = session.get()
+        rs = bs.query_hs300_stocks(date=asof or "")
+        if rs.error_code != "0":
+            raise DataSourceError(f"baostock hs300 error {rs.error_code}: {rs.error_msg}")
+        rows = []
+        while rs.next():
+            rows.append(rs.get_row_data())
+        df = pd.DataFrame(rows, columns=rs.fields)
+        if df.empty:
+            return df
+        df["symbol"] = df["code"].map(to_plain_code)
+        keep = [c for c in ["updateDate", "code", "code_name", "symbol"] if c in df.columns]
+        return df[keep].drop_duplicates("symbol")
+
+    def _fetch_hs300_pit_history(self, start: str, end: str) -> pd.DataFrame:
+        query_dates = hs300_snapshot_query_dates(start, end)
+        session = _BaoStockSession()
+        frames = []
+        try:
+            for i, qdate in enumerate(query_dates, 1):
+                snap = None
+                last_err = None
+                for candidate in nearby_query_dates(qdate, max_shift=7):
+                    if pd.Timestamp(candidate) > pd.Timestamp(end) + pd.Timedelta(days=7):
+                        break
+                    try:
+                        df = self._query_hs300_on_session(session, asof=candidate)
+                        if df is not None and len(df) >= 200:
+                            snap = df.copy()
+                            snap["query_date"] = pd.Timestamp(candidate)
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                        session.close()
+                        time.sleep(1.0)
+                if snap is None:
+                    if self.verbose:
+                        print(f"  [data] PIT 快照 {qdate} 为空，已跳过 ({last_err})")
+                    continue
+                frames.append(snap)
+                if self.verbose and (i % 12 == 0 or i == len(query_dates)):
+                    print(f"  [data] PIT 成分股快照 {i}/{len(query_dates)}")
+        finally:
+            session.close()
+        if not frames:
+            return pd.DataFrame()
+        raw = pd.concat(frames, ignore_index=True)
+        raw = raw.rename(columns={"updateDate": "snapshot_date"})
+        return normalize_pit_snapshots(raw)
 
     def _load_industry_table(self, use_cache: bool = True, asof: Optional[str] = None) -> Optional[pd.Series]:
         path = self.cache_dir / "ashare_industry.parquet"
@@ -338,21 +483,43 @@ class AShareDataProvider(BaseDataProvider):
         kind = "index" if is_index else "stock"
         return self.cache_dir / f"ashare_{kind}_{code}_{adj}.parquet"
 
+    def _read_cached_symbol(self, code: str, start: str, end: str, use_cache: bool,
+                            is_index: bool) -> Optional[pd.DataFrame]:
+        path = self._cache_path(code, is_index)
+        start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+        if not (use_cache and path.exists()):
+            return None
+        cached = pd.read_parquet(path)
+        if cached.empty or "date" not in cached.columns:
+            return None
+        cached["date"] = pd.to_datetime(cached["date"])
+        meta_path = path.with_suffix(".meta")
+        covered_by_meta = False
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+                covered_by_meta = (pd.Timestamp(meta.get("start")) <= start_ts
+                                   and pd.Timestamp(meta.get("end")) >= end_ts)
+            except Exception:  # noqa: BLE001
+                covered_by_meta = False
+        # 覆盖判断：缓存首日不晚于请求开始后 10 天（容忍上市/假期），末日不早于请求结束前 5 天
+        # 若 sidecar 记录的请求区间已覆盖本次请求，则允许上市晚/退市早导致的首尾缺口
+        span_ok = (cached["date"].min() <= start_ts + pd.Timedelta(days=10)
+                   and cached["date"].max() >= end_ts - pd.Timedelta(days=5))
+        if span_ok or covered_by_meta:
+            src_file = path.with_suffix(".source")
+            src = src_file.read_text().strip() if src_file.exists() else "unknown"
+            self.sources_used.add(f"{src} (本地缓存)")
+            return cached[(cached["date"] >= start_ts) & (cached["date"] <= end_ts)]
+        return None
+
     def _load_symbol(self, code: str, start: str, end: str, use_cache: bool,
                      bs_session: "_BaoStockSession", is_index: bool) -> pd.DataFrame:
         path = self._cache_path(code, is_index)
         start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
-        if use_cache and path.exists():
-            cached = pd.read_parquet(path)
-            cached["date"] = pd.to_datetime(cached["date"])
-            meta_start = cached.attrs.get("req_start")
-            # 覆盖判断：缓存首日不晚于请求开始后 10 天（容忍上市/假期），末日不早于请求结束前 5 天
-            if (cached["date"].min() <= start_ts + pd.Timedelta(days=10)
-                    and cached["date"].max() >= end_ts - pd.Timedelta(days=5)):
-                src_file = path.with_suffix(".source")
-                src = src_file.read_text().strip() if src_file.exists() else "unknown"
-                self.sources_used.add(f"{src} (本地缓存)")
-                return cached[(cached["date"] >= start_ts) & (cached["date"] <= end_ts)]
+        cached = self._read_cached_symbol(code, start, end, use_cache, is_index)
+        if cached is not None:
+            return cached
 
         errors = []
         df: Optional[pd.DataFrame] = None
@@ -371,6 +538,7 @@ class AShareDataProvider(BaseDataProvider):
             raise DataSourceError(f"{code} 所有真实数据源均不可用: " + " | ".join(errors))
         df.to_parquet(path, index=False)
         path.with_suffix(".source").write_text(name)
+        path.with_suffix(".meta").write_text(json.dumps({"start": start, "end": end}))
         return df[(df["date"] >= start_ts) & (df["date"] <= end_ts)]
 
     # ----------------------------------------------------------------- sources
@@ -391,6 +559,8 @@ class AShareDataProvider(BaseDataProvider):
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        if rs.error_code != "0":
+            raise DataSourceError(f"baostock error {rs.error_code}: {rs.error_msg}")
         df = pd.DataFrame(rows, columns=rs.fields)
         if df.empty:
             return df
@@ -452,6 +622,20 @@ class AShareDataProvider(BaseDataProvider):
         df["amount"] = df["close"] * df["volume"]
         df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
         return df[["date", "symbol", "open", "high", "low", "close", "volume", "amount"]]
+
+
+def _download_one_symbol(payload):
+    """进程池下载单只股票，避免 baostock 会话在多线程下互相干扰。"""
+    cache_dir, adjust, code, start, end = payload
+    provider = AShareDataProvider(cache_dir, adjust=adjust, verbose=False)
+    session = _BaoStockSession()
+    try:
+        df = provider._load_symbol(code, start, end, True, session, is_index=False)
+        return code, df, None
+    except Exception as exc:  # noqa: BLE001
+        return code, None, repr(exc)
+    finally:
+        session.close()
 
 
 class _BaoStockSession:

@@ -26,7 +26,8 @@ plt.rcParams.update({
 
 def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
                       bench_name: str = "CSI 300", title_suffix: str = "",
-                      extra_navs: Optional[Dict[str, pd.Series]] = None) -> Path:
+                      extra_navs: Optional[Dict[str, pd.Series]] = None,
+                      holdout_start: Optional[str] = None) -> Path:
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
                                   gridspec_kw={"height_ratios": [3, 1]})
     ax1.plot(nav.index, nav.values, label="Ensemble (Ridge + LightGBM)", color="#1f4e79", lw=1.8)
@@ -38,6 +39,10 @@ def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
                      lw=1.2, alpha=0.9)
     ax1.plot(bench_nav.index, bench_nav.values, label="Benchmark: " + bench_name, color="#c0504d", lw=1.4, alpha=0.9)
     ax1.axhline(1.0, color="grey", lw=0.8, ls="--")
+    if holdout_start:
+        hs = pd.Timestamp(holdout_start)
+        ax1.axvline(hs, color="#444444", lw=1.1, ls="--", label="Hold-out Start")
+        ax2.axvline(hs, color="#444444", lw=1.1, ls="--")
     ax1.set_ylabel("Net Asset Value (start = 1.0)")
     ax1.set_title("Walk-Forward Ensemble vs " + bench_name + title_suffix)
     ax1.legend(loc="upper left", frameon=False)
@@ -60,7 +65,8 @@ def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
 
 def plot_factor_analysis(rank_ic: pd.Series, importance: pd.Series, out_path: Path,
                          horizon: int = 5, model_name: str = "Ensemble", rolling: int = 20,
-                         extra_rank_ic: Optional[Dict[str, pd.Series]] = None) -> Path:
+                         extra_rank_ic: Optional[Dict[str, pd.Series]] = None,
+                         holdout_start: Optional[str] = None) -> Path:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), gridspec_kw={"width_ratios": [1.4, 1]})
     ric = rank_ic.dropna()
     colors = np.where(ric.values >= 0, "#4f81bd", "#c0504d")
@@ -75,6 +81,8 @@ def plot_factor_analysis(rank_ic: pd.Series, importance: pd.Series, out_path: Pa
             ax1.plot(roll_s.index, roll_s.values, lw=1.2, alpha=0.9,
                      color=overlay_colors.get(name, "#7f7f7f"), label=f"{name} {rolling}-day mean")
     ax1.axhline(0, color="grey", lw=0.8)
+    if holdout_start:
+        ax1.axvline(pd.Timestamp(holdout_start), color="#444444", lw=1.1, ls="--", label="Hold-out Start")
     ax1.set_ylabel("Rank IC")
     icir = ric.mean() / ric.std() if ric.std() > 0 else float("nan")
     ax1.set_title(f"Out-of-Sample Rank IC (forward {horizon}-day excess return)\n"
@@ -110,18 +118,9 @@ def _fmt(v, pct=False):
     return f"{v:.2%}" if pct else f"{v:.3f}"
 
 
-def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dict, importance: pd.Series,
-                          model_performance: Optional[Dict[str, Dict]] = None,
-                          price_benchmark: Optional[Dict] = None) -> Path:
+def _perf_table(summary: Dict, bench_label: str = "基准") -> list:
     s, b, c = summary["strategy"], summary["benchmark"], summary["comparison"]
-    lines = ["# AI 量化交易系统原型 —— 回测报告", "", "## 运行配置", ""]
-    for k, v in meta.items():
-        lines.append(f"- {k}: {v}")
-    bench_label = "基准"
-    lines += [
-        "",
-        "## 绩效对比",
-        "",
+    return [
         f"| 指标 | 融合策略 | {bench_label} |",
         "| --- | --- | --- |",
         f"| 累计收益率 | {_fmt(s['total_return'], True)} | {_fmt(b['total_return'], True)} |",
@@ -137,6 +136,43 @@ def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dic
         f"- 年化超额收益（差）: {_fmt(c['excess_annual_return'], True)}",
         f"- 基准锚定: {c.get('benchmark_anchor', 'n/a')}",
     ]
+
+
+def _ic_table(ic_summary: Dict) -> list:
+    lines = [
+        "| 模型 | IC 均值 | Rank IC 均值 | ICIR | Rank ICIR | Rank IC>0 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| Ensemble | {_fmt(ic_summary.get('ic_mean'))} | {_fmt(ic_summary.get('rank_ic_mean'))} | "
+        f"{_fmt(ic_summary.get('icir'))} | {_fmt(ic_summary.get('rank_icir'))} | "
+        f"{_fmt(ic_summary.get('rank_ic_positive_ratio'), True)} |",
+    ]
+    if "lgb_rank_ic_mean" in ic_summary:
+        lines.append(
+            f"| LightGBM | {_fmt(ic_summary.get('lgb_ic_mean'))} | {_fmt(ic_summary.get('lgb_rank_ic_mean'))} | "
+            f"{_fmt(ic_summary.get('lgb_icir'))} | {_fmt(ic_summary.get('lgb_rank_icir'))} | "
+            f"{_fmt(ic_summary.get('lgb_rank_ic_positive_ratio'), True)} |"
+        )
+    if "ridge_rank_ic_mean" in ic_summary:
+        lines.append(
+            f"| Ridge | {_fmt(ic_summary.get('ridge_ic_mean'))} | {_fmt(ic_summary.get('ridge_rank_ic_mean'))} | "
+            f"{_fmt(ic_summary.get('ridge_icir'))} | {_fmt(ic_summary.get('ridge_rank_icir'))} | "
+            f"{_fmt(ic_summary.get('ridge_rank_ic_positive_ratio'), True)} |"
+        )
+    return lines
+
+
+def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dict, importance: pd.Series,
+                          model_performance: Optional[Dict[str, Dict]] = None,
+                          price_benchmark: Optional[Dict] = None,
+                          period_results: Optional[Dict] = None,
+                          price_period_results: Optional[Dict] = None) -> Path:
+    s, b, c = summary["strategy"], summary["benchmark"], summary["comparison"]
+    lines = ["# AI 量化交易系统原型 —— 回测报告", "", "## 运行配置", ""]
+    for k, v in meta.items():
+        lines.append(f"- {k}: {v}")
+    bench_label = "基准"
+    lines += ["", "## 绩效对比", ""]
+    lines += _perf_table(summary, bench_label)
     if price_benchmark:
         pb = price_benchmark.get("benchmark", price_benchmark)
         lines += [
@@ -173,28 +209,30 @@ def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dic
             f"| CSI 300 | {_fmt(b['total_return'], True)} | {_fmt(b['annual_return'], True)} | "
             f"{_fmt(b['sharpe'])} | {_fmt(b['max_drawdown'], True)} |"
         )
-    lines += [
-        "",
-        "## 样本外预测能力",
-        "",
-        "| 模型 | IC 均值 | Rank IC 均值 | ICIR | Rank ICIR | Rank IC>0 |",
-        "| --- | --- | --- | --- | --- | --- |",
-        f"| Ensemble | {_fmt(ic_summary.get('ic_mean'))} | {_fmt(ic_summary.get('rank_ic_mean'))} | "
-        f"{_fmt(ic_summary.get('icir'))} | {_fmt(ic_summary.get('rank_icir'))} | "
-        f"{_fmt(ic_summary.get('rank_ic_positive_ratio'), True)} |",
-    ]
-    if "lgb_rank_ic_mean" in ic_summary:
-        lines.append(
-            f"| LightGBM | {_fmt(ic_summary.get('lgb_ic_mean'))} | {_fmt(ic_summary.get('lgb_rank_ic_mean'))} | "
-            f"{_fmt(ic_summary.get('lgb_icir'))} | {_fmt(ic_summary.get('lgb_rank_icir'))} | "
-            f"{_fmt(ic_summary.get('lgb_rank_ic_positive_ratio'), True)} |"
-        )
-    if "ridge_rank_ic_mean" in ic_summary:
-        lines.append(
-            f"| Ridge | {_fmt(ic_summary.get('ridge_ic_mean'))} | {_fmt(ic_summary.get('ridge_rank_ic_mean'))} | "
-            f"{_fmt(ic_summary.get('ridge_icir'))} | {_fmt(ic_summary.get('ridge_rank_icir'))} | "
-            f"{_fmt(ic_summary.get('ridge_rank_ic_positive_ratio'), True)} |"
-        )
+    if period_results:
+        for key, title in (("dev", "Dev 开发验证期"), ("holdout", "Hold-out 封存样本外")):
+            block = period_results.get(key)
+            if not block:
+                continue
+            lines += ["", f"## {title}（{block.get('start')} ~ {block.get('end')}）", ""]
+            lines += _perf_table(block["performance"], bench_label)
+            if price_period_results and key in price_period_results:
+                pb = price_period_results[key]["performance"]["benchmark"]
+                lines += [
+                    "",
+                    f"### {title} 口径对照：000300 价格指数",
+                    "",
+                    "| 指标 | 000300 价格指数 |",
+                    "| --- | --- |",
+                    f"| 累计收益率 | {_fmt(pb.get('total_return'), True)} |",
+                    f"| 年化收益率 | {_fmt(pb.get('annual_return'), True)} |",
+                    f"| 最大回撤 | {_fmt(pb.get('max_drawdown'), True)} |",
+                    f"| 夏普比率 | {_fmt(pb.get('sharpe'))} |",
+                ]
+            lines += ["", f"### {title} IC / Rank IC", ""]
+            lines += _ic_table(block.get("ic") or {})
+    lines += ["", "## 样本外预测能力", ""]
+    lines += _ic_table(ic_summary)
     lines += ["", "## Top 10 特征重要性", "", "| 因子 | 重要性 |", "| --- | --- |"]
     for k, v in importance.sort_values(ascending=False).head(10).items():
         lines.append(f"| {k} | {v:.4f} |")
