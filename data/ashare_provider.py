@@ -220,9 +220,13 @@ class AShareDataProvider(BaseDataProvider):
         retry = []
         with ProcessPoolExecutor(max_workers=workers) as pool:
             futs = {pool.submit(_download_one_symbol, p): p[2] for p in payloads}
-            for fut in as_completed(futs):
-                code, df, err = fut.result()
+            for fut in as_completed(futs, timeout=3 * 60 * 60):
+                code = futs[fut]
                 done += 1
+                try:
+                    code, df, err = fut.result(timeout=240)
+                except Exception as exc:  # noqa: BLE001
+                    df, err = None, repr(exc)
                 if df is not None and len(df):
                     frames.append(df)
                     self.sources_used.add("baostock")
@@ -627,15 +631,19 @@ class AShareDataProvider(BaseDataProvider):
 def _download_one_symbol(payload):
     """进程池下载单只股票，避免 baostock 会话在多线程下互相干扰。"""
     cache_dir, adjust, code, start, end = payload
-    provider = AShareDataProvider(cache_dir, adjust=adjust, verbose=False)
-    session = _BaoStockSession()
-    try:
-        df = provider._load_symbol(code, start, end, True, session, is_index=False)
-        return code, df, None
-    except Exception as exc:  # noqa: BLE001
-        return code, None, repr(exc)
-    finally:
-        session.close()
+    last_err = None
+    for attempt in range(1, 4):
+        provider = AShareDataProvider(cache_dir, adjust=adjust, verbose=False)
+        session = _BaoStockSession()
+        try:
+            df = provider._load_symbol(code, start, end, True, session, is_index=False)
+            return code, df, None
+        except Exception as exc:  # noqa: BLE001
+            last_err = repr(exc)
+            time.sleep(min(2 * attempt, 6))
+        finally:
+            session.close()
+    return code, None, last_err
 
 
 class _BaoStockSession:
@@ -654,6 +662,14 @@ class _BaoStockSession:
                 lg = bs.login()
                 if lg.error_code != "0":
                     raise DataSourceError(f"baostock login failed: {lg.error_msg}")
+                # baostock 默认 socket 无超时，长时间批量下载可能永久阻塞
+                try:
+                    import baostock.common.context as bs_context
+                    sock = getattr(bs_context, "default_socket", None)
+                    if sock is not None:
+                        sock.settimeout(90)
+                except Exception:  # noqa: BLE001
+                    pass
                 self._bs = bs
             except Exception as exc:  # noqa: BLE001
                 self._failed = exc
