@@ -15,23 +15,26 @@ from typing import Iterable, List, Optional
 import pandas as pd
 
 from data.base import BaseDataProvider, normalize_ohlcv
+from data.universe import (
+    LEGACY_UNIVERSE,
+    OTHER_INDUSTRY,
+    STATIC_HS300_SYMBOLS,
+    expanded_symbols,
+    legacy_symbols,
+    normalize_industry,
+    select_universe,
+    static_industry_map,
+)
 
 # 41 只高流动性 A 股代表标的（沪深 300 成分股龙头，覆盖主要行业）
-DEFAULT_UNIVERSE = {
-    "消费": ["600519", "000858", "000568", "600887", "603288", "000333", "000651", "600690"],
-    "金融": ["601318", "600036", "601166", "601398", "601288", "600030", "601688", "601601"],
-    "科技": ["002415", "000063", "002475", "603501", "002230", "000725"],
-    "医药": ["600276", "300760", "000538", "603259", "600436"],
-    "制造/新能源": ["300750", "002594", "601012", "600031", "601766", "600309"],
-    "能源/材料": ["601857", "600028", "601088", "600900", "601899", "600585"],
-    "交运": ["002352", "601919"],
-}
+DEFAULT_UNIVERSE = LEGACY_UNIVERSE
 
 BS_FIELDS = "date,code,open,high,low,close,preclose,volume,amount,turn,pctChg,tradestatus,isST"
 
 
 def default_symbols() -> List[str]:
-    return [s for lst in DEFAULT_UNIVERSE.values() for s in lst]
+    """第一阶段 41 只龙头股票池，保持向后兼容。"""
+    return legacy_symbols()
 
 
 def to_bs_code(symbol: str) -> str:
@@ -66,19 +69,92 @@ class AShareDataProvider(BaseDataProvider):
     def list_symbols(self) -> List[str]:
         return default_symbols()
 
+    def resolve_universe(self, universe: str = "hs300", universe_size: Optional[int] = 120,
+                         use_cache: bool = True, asof: Optional[str] = None) -> List[str]:
+        """解析股票池。
+
+        universe:
+          - legacy: 第一阶段 41 只龙头
+          - expanded: 约 130 只静态扩展池
+          - hs300: 优先 baostock.query_hs300_stocks()，失败则回退静态沪深 300 / 扩展列表
+        universe_size: 截取前 N 只；None 或 <=0 表示不截取。
+        """
+        key = (universe or "hs300").lower()
+        if key in ("legacy", "default", "41"):
+            symbols = default_symbols()
+        elif key in ("expanded", "liquid"):
+            symbols = expanded_symbols()
+        elif key in ("hs300", "csi300", "000300"):
+            symbols = self.get_hs300_symbols(use_cache=use_cache, asof=asof)
+        else:
+            raise ValueError(f"未知股票池: {universe}，可选 legacy / expanded / hs300")
+        preferred = expanded_symbols() if key != "legacy" else default_symbols()
+        return select_universe(symbols, universe_size, preferred=preferred)
+
+    def get_hs300_symbols(self, use_cache: bool = True, asof: Optional[str] = None) -> List[str]:
+        """动态拉取沪深 300 成分股并缓存；失败时回退静态快照。"""
+        path = self.cache_dir / "ashare_hs300.parquet"
+        if use_cache and path.exists():
+            cached = pd.read_parquet(path)
+            codes = [to_plain_code(c) for c in cached["symbol"].astype(str).tolist()]
+            if codes:
+                self.sources_used.add("hs300 (本地缓存)")
+                return codes
+        try:
+            df = self._fetch_hs300(asof=asof)
+            if df is None or df.empty:
+                raise DataSourceError("baostock.query_hs300_stocks 返回空结果")
+            df.to_parquet(path, index=False)
+            self.sources_used.add("baostock hs300")
+            return [to_plain_code(c) for c in df["symbol"].astype(str).tolist()]
+        except Exception as exc:  # noqa: BLE001
+            if self.verbose:
+                print(f"  [data] 沪深300成分股动态拉取失败，使用静态回退: {exc!r}")
+            fallback = list(STATIC_HS300_SYMBOLS) or expanded_symbols()
+            self.sources_used.add("hs300 (静态回退)")
+            return fallback
+
+    def get_industry_map(self, symbols: Iterable[str], use_cache: bool = True,
+                         asof: Optional[str] = None) -> pd.Series:
+        """返回 symbol -> 行业 的映射；缺失行业归为 Other。优先 baostock，失败回退静态表。"""
+        symbols = [to_plain_code(s) for s in symbols]
+        live = self._load_industry_table(use_cache=use_cache, asof=asof)
+        static = static_industry_map(symbols)
+        out = {}
+        for sym in symbols:
+            val = None
+            if live is not None and sym in live.index:
+                val = live.loc[sym]
+            if val is None or normalize_industry(val) == OTHER_INDUSTRY:
+                val = static.get(sym, OTHER_INDUSTRY)
+            out[sym] = normalize_industry(val)
+        series = pd.Series(out, name="industry")
+        series.index.name = "symbol"
+        return series
+
     # ------------------------------------------------------------------ public
     def get_daily_bars(self, symbols: Iterable[str], start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
         frames = []
         symbols = list(symbols)
+        failed = []
         bs_session = _BaoStockSession()
         try:
             for i, sym in enumerate(symbols, 1):
-                df = self._load_symbol(to_plain_code(sym), start, end, use_cache, bs_session, is_index=False)
-                frames.append(df)
+                try:
+                    df = self._load_symbol(to_plain_code(sym), start, end, use_cache, bs_session, is_index=False)
+                    frames.append(df)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append((to_plain_code(sym), exc))
+                    if self.verbose:
+                        print(f"  [data] 跳过 {to_plain_code(sym)}: {exc}")
                 if self.verbose and (i % 10 == 0 or i == len(symbols)):
                     print(f"  [data] 已加载 {i}/{len(symbols)} 只股票")
         finally:
             bs_session.close()
+        if not frames:
+            raise DataSourceError("股票池全部下载失败: " + "; ".join(f"{c}: {e}" for c, e in failed[:5]))
+        if failed and self.verbose:
+            print(f"  [data] {len(failed)} 只股票下载失败，已跳过")
         out = normalize_ohlcv(pd.concat(frames, ignore_index=True))
         return out
 
@@ -90,6 +166,67 @@ class AShareDataProvider(BaseDataProvider):
         finally:
             bs_session.close()
         return normalize_ohlcv(df)
+
+    def _fetch_hs300(self, asof: Optional[str] = None) -> pd.DataFrame:
+        session = _BaoStockSession()
+        try:
+            bs = session.get()
+            rs = bs.query_hs300_stocks(date=asof or "")
+            if rs.error_code != "0":
+                raise DataSourceError(f"baostock hs300 error {rs.error_code}: {rs.error_msg}")
+            rows = []
+            while rs.next():
+                rows.append(rs.get_row_data())
+            df = pd.DataFrame(rows, columns=rs.fields)
+            if df.empty:
+                return df
+            df["symbol"] = df["code"].map(to_plain_code)
+            keep = [c for c in ["updateDate", "code", "code_name", "symbol"] if c in df.columns]
+            return df[keep].drop_duplicates("symbol")
+        finally:
+            session.close()
+
+    def _load_industry_table(self, use_cache: bool = True, asof: Optional[str] = None) -> Optional[pd.Series]:
+        path = self.cache_dir / "ashare_industry.parquet"
+        if use_cache and path.exists():
+            cached = pd.read_parquet(path)
+            cached["symbol"] = cached["symbol"].map(to_plain_code)
+            cached["industry"] = cached["industry"].map(normalize_industry)
+            self.sources_used.add("industry (本地缓存)")
+            return cached.drop_duplicates("symbol").set_index("symbol")["industry"]
+        try:
+            df = self._fetch_industry(asof=asof)
+            if df is None or df.empty:
+                raise DataSourceError("baostock.query_stock_industry 返回空结果")
+            df.to_parquet(path, index=False)
+            self.sources_used.add("baostock industry")
+            return df.drop_duplicates("symbol").set_index("symbol")["industry"]
+        except Exception as exc:  # noqa: BLE001
+            if self.verbose:
+                print(f"  [data] 行业分类动态拉取失败，使用静态回退: {exc!r}")
+            self.sources_used.add("industry (静态回退)")
+            return None
+
+    def _fetch_industry(self, asof: Optional[str] = None) -> pd.DataFrame:
+        session = _BaoStockSession()
+        try:
+            bs = session.get()
+            rs = bs.query_stock_industry(date=asof or "")
+            if rs.error_code != "0":
+                raise DataSourceError(f"baostock industry error {rs.error_code}: {rs.error_msg}")
+            rows = []
+            while rs.next():
+                rows.append(rs.get_row_data())
+            df = pd.DataFrame(rows, columns=rs.fields)
+            if df.empty:
+                return df
+            df["symbol"] = df["code"].map(to_plain_code)
+            df["industry"] = df["industry"].map(normalize_industry)
+            keep = [c for c in ["updateDate", "code", "code_name", "industry",
+                                "industryClassification", "symbol"] if c in df.columns]
+            return df[keep]
+        finally:
+            session.close()
 
     # ----------------------------------------------------------------- caching
     def _cache_path(self, code: str, is_index: bool) -> Path:

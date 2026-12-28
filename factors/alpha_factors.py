@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Mapping, Optional, Union
 
 import numpy as np
 import pandas as pd
+
+IndustryMap = Union[pd.Series, Mapping[str, str]]
 
 FACTOR_NAMES: List[str] = [
     "mom_5", "mom_10", "mom_20", "mom_60",
@@ -118,15 +120,59 @@ def winsorize_mad(s: pd.Series, n: float = 5.0) -> pd.Series:
     return s.clip(med - width, med + width)
 
 
-def cross_sectional_preprocess(features: pd.DataFrame, mad_n: float = 5.0) -> pd.DataFrame:
-    """逐日截面预处理：MAD 去极值 -> Z-Score 标准化 -> 缺失填 0（截面均值）。
+def _industry_for_index(index: pd.Index, industry: Optional[IndustryMap]) -> pd.Series:
+    symbols = index.get_level_values("symbol") if isinstance(index, pd.MultiIndex) else index
+    if industry is None:
+        mapped = pd.Series("Other", index=index)
+    elif isinstance(industry, pd.Series):
+        lookup = industry.copy()
+        lookup.index = lookup.index.astype(str).str.split(".").str[-1]
+        mapped = pd.Series(symbols.astype(str), index=index).map(lookup)
+    else:
+        lookup = {str(k).split(".")[-1]: v for k, v in dict(industry).items()}
+        mapped = pd.Series(symbols.astype(str), index=index).map(lookup)
+    mapped = mapped.fillna("Other").map(lambda x: str(x).strip() or "Other")
+    mapped.index = index
+    return mapped
 
-    每个交易日独立处理，只依赖当日截面，不引入未来信息。
+
+def industry_neutralize(values: pd.Series, industry: pd.Series, min_count: int = 2) -> pd.Series:
+    """按行业去均值。有效样本少于 min_count 的行业保持原值，避免清零或产生 NaN。
+
+    只使用当日截面与已知行业映射，不引入未来信息。行业哑变量回归（含截距、去掉一列）
+    的残差与“行业内去均值”等价；样本不足的行业不做回归，以免整组信号被抹掉。
     """
+    out = values.astype(float).copy()
+    industry = industry.reindex(values.index)
+    valid = out.notna() & industry.notna()
+    if not valid.any():
+        return out
+    grouped = out[valid].groupby(industry[valid], sort=False)
+    for _, grp in grouped:
+        if len(grp) >= int(min_count):
+            out.loc[grp.index] = grp - grp.mean()
+        # 小样本行业：保留去极值后的原值
+    return out
+
+
+def cross_sectional_preprocess(features: pd.DataFrame, mad_n: float = 5.0,
+                               industry: Optional[IndustryMap] = None,
+                               neutralize: bool = False,
+                               min_industry_count: int = 2) -> pd.DataFrame:
+    """逐日截面预处理：MAD 去极值 -> （可选）行业中性化 -> Z-Score 标准化 -> 缺失填 0。
+
+    每个交易日独立处理，只依赖当日截面与静态/历史已知行业映射，不引入未来信息。
+    neutralize=True 且提供 industry 时，在去极值之后按行业去均值。
+    """
+    industry_series = _industry_for_index(features.index, industry) if neutralize else None
+
     def _one_day(g: pd.DataFrame) -> pd.DataFrame:
         res = {}
+        day_industry = industry_series.reindex(g.index) if industry_series is not None else None
         for col in g.columns:
             s = winsorize_mad(g[col].astype(float), mad_n)
+            if day_industry is not None:
+                s = industry_neutralize(s, day_industry, min_count=min_industry_count)
             mu, sd = s.mean(), s.std()
             if np.isfinite(sd) and sd > 0:
                 z = (s - mu) / sd

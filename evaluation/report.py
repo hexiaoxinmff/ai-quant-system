@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 
 import matplotlib
 
@@ -25,14 +25,20 @@ plt.rcParams.update({
 
 
 def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
-                      bench_name: str = "CSI 300", title_suffix: str = "") -> Path:
+                      bench_name: str = "CSI 300", title_suffix: str = "",
+                      extra_navs: Optional[Dict[str, pd.Series]] = None) -> Path:
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
                                   gridspec_kw={"height_ratios": [3, 1]})
-    ax1.plot(nav.index, nav.values, label="ML Factor Strategy (Top-K, walk-forward)", color="#1f4e79", lw=1.8)
+    ax1.plot(nav.index, nav.values, label="Ensemble (Ridge + LightGBM)", color="#1f4e79", lw=1.8)
+    palette = {"Ridge": "#4f81bd", "LightGBM": "#9bbb59", "HistGradientBoosting": "#9bbb59"}
+    if extra_navs:
+        for name, series in extra_navs.items():
+            ax1.plot(series.index, series.values, label=name, color=palette.get(name, "#7f7f7f"),
+                     lw=1.2, alpha=0.9)
     ax1.plot(bench_nav.index, bench_nav.values, label="Benchmark: " + bench_name, color="#c0504d", lw=1.4, alpha=0.9)
     ax1.axhline(1.0, color="grey", lw=0.8, ls="--")
     ax1.set_ylabel("Net Asset Value (start = 1.0)")
-    ax1.set_title("Walk-Forward ML Factor Strategy vs " + bench_name + title_suffix)
+    ax1.set_title("Walk-Forward Ensemble vs " + bench_name + title_suffix)
     ax1.legend(loc="upper left", frameon=False)
 
     dd_s = drawdown_series(nav)
@@ -52,19 +58,28 @@ def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
 
 
 def plot_factor_analysis(rank_ic: pd.Series, importance: pd.Series, out_path: Path,
-                         horizon: int = 5, model_name: str = "LightGBM", rolling: int = 20) -> Path:
+                         horizon: int = 5, model_name: str = "Ensemble", rolling: int = 20,
+                         extra_rank_ic: Optional[Dict[str, pd.Series]] = None) -> Path:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), gridspec_kw={"width_ratios": [1.4, 1]})
     ric = rank_ic.dropna()
     colors = np.where(ric.values >= 0, "#4f81bd", "#c0504d")
-    ax1.bar(ric.index, ric.values, color=colors, width=1.0, alpha=0.7, label="Daily Rank IC (OOS)")
+    ax1.bar(ric.index, ric.values, color=colors, width=1.0, alpha=0.55, label="Ensemble daily Rank IC (OOS)")
     roll = ric.rolling(rolling, min_periods=max(3, rolling // 2)).mean()
-    ax1.plot(roll.index, roll.values, color="#1f1f1f", lw=1.5, label=f"{rolling}-day rolling mean")
+    ax1.plot(roll.index, roll.values, color="#1f1f1f", lw=1.5, label=f"Ensemble {rolling}-day rolling mean")
+    overlay_colors = {"Ridge": "#c0504d", "LightGBM": "#9bbb59"}
+    if extra_rank_ic:
+        for name, series in extra_rank_ic.items():
+            s = series.dropna()
+            roll_s = s.rolling(rolling, min_periods=max(3, rolling // 2)).mean()
+            ax1.plot(roll_s.index, roll_s.values, lw=1.2, alpha=0.9,
+                     color=overlay_colors.get(name, "#7f7f7f"), label=f"{name} {rolling}-day mean")
     ax1.axhline(0, color="grey", lw=0.8)
     ax1.set_ylabel("Rank IC")
+    icir = ric.mean() / ric.std() if ric.std() > 0 else float("nan")
     ax1.set_title(f"Out-of-Sample Rank IC (forward {horizon}-day excess return)\n"
-                  f"Mean={ric.mean():.4f}, ICIR={ric.mean() / ric.std():.3f}")
+                  f"Ensemble Mean={ric.mean():.4f}, ICIR={icir:.3f}")
     ax1b = ax1.twinx()
-    ax1b.plot(ric.index, ric.cumsum().values, color="#9bbb59", lw=1.6, label="Cumulative Rank IC")
+    ax1b.plot(ric.index, ric.cumsum().values, color="#9bbb59", lw=1.6, label="Ensemble cumulative Rank IC")
     ax1b.set_ylabel("Cumulative Rank IC")
     ax1b.grid(False)
     h1, l1 = ax1.get_legend_handles_labels()
@@ -94,7 +109,8 @@ def _fmt(v, pct=False):
     return f"{v:.2%}" if pct else f"{v:.3f}"
 
 
-def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dict, importance: pd.Series) -> Path:
+def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dict, importance: pd.Series,
+                          model_performance: Optional[Dict[str, Dict]] = None) -> Path:
     s, b, c = summary["strategy"], summary["benchmark"], summary["comparison"]
     lines = ["# AI 量化交易系统原型 —— 回测报告", "", "## 运行配置", ""]
     for k, v in meta.items():
@@ -103,7 +119,7 @@ def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dic
         "",
         "## 绩效对比",
         "",
-        "| 指标 | 策略 | 基准 |",
+        "| 指标 | 融合策略 | 基准 |",
         "| --- | --- | --- |",
         f"| 累计收益率 | {_fmt(s['total_return'], True)} | {_fmt(b['total_return'], True)} |",
         f"| 年化收益率 | {_fmt(s['annual_return'], True)} | {_fmt(b['annual_return'], True)} |",
@@ -120,18 +136,43 @@ def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dic
         f"- 调仓周期跑赢基准比例: {_fmt(s.get('rebalance_excess_win_rate'), True)}",
         f"- 平均单次调仓换手率（买卖成交额/权益）: {_fmt(s.get('avg_turnover'), True)}",
         f"- 年化换手率: {_fmt(s.get('annual_turnover'))}",
+    ]
+    if model_performance:
+        lines += ["", "## 单模型与融合模型回测对比", "",
+                  "| 模型 | 累计收益率 | 年化收益率 | 夏普比率 | 最大回撤 |",
+                  "| --- | --- | --- | --- | --- |"]
+        for name, perf in model_performance.items():
+            st = perf.get("strategy", perf)
+            lines.append(
+                f"| {name} | {_fmt(st.get('total_return'), True)} | {_fmt(st.get('annual_return'), True)} | "
+                f"{_fmt(st.get('sharpe'))} | {_fmt(st.get('max_drawdown'), True)} |"
+            )
+        lines.append(
+            f"| CSI 300 | {_fmt(b['total_return'], True)} | {_fmt(b['annual_return'], True)} | "
+            f"{_fmt(b['sharpe'])} | {_fmt(b['max_drawdown'], True)} |"
+        )
+    lines += [
         "",
         "## 样本外预测能力",
         "",
-        f"- IC 均值: {_fmt(ic_summary.get('ic_mean'))}",
-        f"- Rank IC 均值: {_fmt(ic_summary.get('rank_ic_mean'))}",
-        f"- ICIR: {_fmt(ic_summary.get('icir'))}",
-        f"- Rank ICIR: {_fmt(ic_summary.get('rank_icir'))}",
-        f"- Rank IC > 0 比例: {_fmt(ic_summary.get('rank_ic_positive_ratio'), True)}",
+        "| 模型 | IC 均值 | Rank IC 均值 | ICIR | Rank ICIR | Rank IC>0 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| Ensemble | {_fmt(ic_summary.get('ic_mean'))} | {_fmt(ic_summary.get('rank_ic_mean'))} | "
+        f"{_fmt(ic_summary.get('icir'))} | {_fmt(ic_summary.get('rank_icir'))} | "
+        f"{_fmt(ic_summary.get('rank_ic_positive_ratio'), True)} |",
     ]
+    if "lgb_rank_ic_mean" in ic_summary:
+        lines.append(
+            f"| LightGBM | {_fmt(ic_summary.get('lgb_ic_mean'))} | {_fmt(ic_summary.get('lgb_rank_ic_mean'))} | "
+            f"{_fmt(ic_summary.get('lgb_icir'))} | {_fmt(ic_summary.get('lgb_rank_icir'))} | "
+            f"{_fmt(ic_summary.get('lgb_rank_ic_positive_ratio'), True)} |"
+        )
     if "ridge_rank_ic_mean" in ic_summary:
-        lines.append(f"- Ridge 基线 Rank IC 均值: {_fmt(ic_summary['ridge_rank_ic_mean'])}，"
-                     f"Rank ICIR: {_fmt(ic_summary['ridge_rank_icir'])}")
+        lines.append(
+            f"| Ridge | {_fmt(ic_summary.get('ridge_ic_mean'))} | {_fmt(ic_summary.get('ridge_rank_ic_mean'))} | "
+            f"{_fmt(ic_summary.get('ridge_icir'))} | {_fmt(ic_summary.get('ridge_rank_icir'))} | "
+            f"{_fmt(ic_summary.get('ridge_rank_ic_positive_ratio'), True)} |"
+        )
     lines += ["", "## Top 10 特征重要性", "", "| 因子 | 重要性 |", "| --- | --- |"]
     for k, v in importance.sort_values(ascending=False).head(10).items():
         lines.append(f"| {k} | {v:.4f} |")
