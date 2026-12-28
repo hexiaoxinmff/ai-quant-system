@@ -30,7 +30,8 @@ def plot_equity_curve(nav: pd.Series, bench_nav: pd.Series, out_path: Path,
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
                                   gridspec_kw={"height_ratios": [3, 1]})
     ax1.plot(nav.index, nav.values, label="Ensemble (Ridge + LightGBM)", color="#1f4e79", lw=1.8)
-    palette = {"Ridge": "#4f81bd", "LightGBM": "#9bbb59", "HistGradientBoosting": "#9bbb59"}
+    palette = {"Ridge": "#4f81bd", "LightGBM": "#9bbb59", "HistGradientBoosting": "#9bbb59",
+               "CSI 300 Price (000300)": "#c0504d"}
     if extra_navs:
         for name, series in extra_navs.items():
             ax1.plot(series.index, series.values, label=name, color=palette.get(name, "#7f7f7f"),
@@ -110,16 +111,18 @@ def _fmt(v, pct=False):
 
 
 def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dict, importance: pd.Series,
-                          model_performance: Optional[Dict[str, Dict]] = None) -> Path:
+                          model_performance: Optional[Dict[str, Dict]] = None,
+                          price_benchmark: Optional[Dict] = None) -> Path:
     s, b, c = summary["strategy"], summary["benchmark"], summary["comparison"]
     lines = ["# AI 量化交易系统原型 —— 回测报告", "", "## 运行配置", ""]
     for k, v in meta.items():
         lines.append(f"- {k}: {v}")
+    bench_label = "基准"
     lines += [
         "",
         "## 绩效对比",
         "",
-        "| 指标 | 融合策略 | 基准 |",
+        f"| 指标 | 融合策略 | {bench_label} |",
         "| --- | --- | --- |",
         f"| 累计收益率 | {_fmt(s['total_return'], True)} | {_fmt(b['total_return'], True)} |",
         f"| 年化收益率 | {_fmt(s['annual_return'], True)} | {_fmt(b['annual_return'], True)} |",
@@ -132,6 +135,25 @@ def write_markdown_report(path: Path, meta: Dict, summary: Dict, ic_summary: Dic
         "",
         f"- 相对基准累计超额（净值比）: {_fmt(c['excess_total_return'], True)}",
         f"- 年化超额收益（差）: {_fmt(c['excess_annual_return'], True)}",
+        f"- 基准锚定: {c.get('benchmark_anchor', 'n/a')}",
+    ]
+    if price_benchmark:
+        pb = price_benchmark.get("benchmark", price_benchmark)
+        lines += [
+            "",
+            "### 口径对照：沪深300价格指数 000300（不含分红）",
+            "",
+            "策略盯市近似含分红，主基准若为 H00300 全收益则口径一致。下列价格指数仅作对照，不与策略混称为同一口径。",
+            "",
+            "| 指标 | 000300 价格指数 |",
+            "| --- | --- |",
+            f"| 累计收益率 | {_fmt(pb.get('total_return'), True)} |",
+            f"| 年化收益率 | {_fmt(pb.get('annual_return'), True)} |",
+            f"| 最大回撤 | {_fmt(pb.get('max_drawdown'), True)} |",
+            f"| 夏普比率 | {_fmt(pb.get('sharpe'))} |",
+        ]
+    lines += [
+        "",
         f"- 调仓周期胜率: {_fmt(s.get('rebalance_win_rate'), True)}（共 {s.get('n_rebalance_periods')} 个周期）",
         f"- 调仓周期跑赢基准比例: {_fmt(s.get('rebalance_excess_win_rate'), True)}",
         f"- 平均单次调仓换手率（买卖成交额/权益）: {_fmt(s.get('avg_turnover'), True)}",

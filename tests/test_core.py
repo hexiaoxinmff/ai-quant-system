@@ -16,6 +16,7 @@ from config.markets import ASHARE_CONFIG, CRYPTO_CONFIG, MarketConfig, get_marke
 from data.ashare_provider import AShareDataProvider  # noqa: E402
 from data.base import OHLCV_COLUMNS, BaseDataProvider, normalize_ohlcv  # noqa: E402
 from data.crypto_provider import CryptoDataProvider  # noqa: E402
+from evaluation.metrics import performance_stats, summarize_backtest  # noqa: E402
 from factors.alpha_factors import compute_factors, cross_sectional_preprocess, stack_factors  # noqa: E402
 from models.ml_predictor import (  # noqa: E402
     forward_open_return,
@@ -140,15 +141,19 @@ def test_price_limit_rules():
     assert ASHARE_CONFIG.limit_for("600000", is_st=True) == pytest.approx(0.05)
     assert CRYPTO_CONFIG.limit_for("BTC/USDT") is None
     engine = BacktestEngine(ASHARE_CONFIG)
-    one_up = pd.Series({"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "pct_chg": 10.0, "is_st": 0})
+    one_up = pd.Series({"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0,
+                        "preclose": 10.0, "pct_chg": 10.0, "is_st": 0})
     assert engine._limit_flags("600000", one_up) == {"limit_up": True, "limit_down": False}
-    one_down = pd.Series({"open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0, "pct_chg": -10.0, "is_st": 0})
+    one_down = pd.Series({"open": 9.0, "high": 9.0, "low": 9.0, "close": 9.0,
+                          "preclose": 10.0, "pct_chg": -10.0, "is_st": 0})
     assert engine._limit_flags("600000", one_down)["limit_down"]
-    # 涨停但非一字板（盘中打开过）不算一字板
-    opened = pd.Series({"open": 10.5, "high": 11.0, "low": 10.2, "close": 11.0, "pct_chg": 10.0, "is_st": 0})
+    # 开盘未涨停：即使收盘涨停、盘中打开，开盘仍可买
+    opened = pd.Series({"open": 10.5, "high": 11.0, "low": 10.2, "close": 11.0,
+                        "preclose": 10.0, "pct_chg": 10.0, "is_st": 0})
     assert not engine._limit_flags("600000", opened)["limit_up"]
     # 创业板 10% 不算涨停
-    chinext = pd.Series({"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "pct_chg": 10.0, "is_st": 0})
+    chinext = pd.Series({"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0,
+                         "preclose": 10.0, "pct_chg": 10.0, "is_st": 0})
     assert not engine._limit_flags("300750", chinext)["limit_up"]
 
 
@@ -204,7 +209,7 @@ def test_limit_up_one_line_blocks_buy():
     res, dates = _run_small_backtest(ASHARE_CONFIG, limit_up_symbol="600001")
     first_exec = dates[1]
     day_trades = res.trades[res.trades.date == first_exec]
-    assert "600001" not in set(day_trades.symbol), "一字涨停不可买入"
+    assert "600001" not in set(day_trades.symbol), "开盘涨停不可买入"
     assert "600002" in set(day_trades.symbol)
 
 
@@ -283,3 +288,155 @@ def test_data_provider_interface_extensible(tmp_path):
 def test_normalize_ohlcv_rejects_missing_columns():
     with pytest.raises(ValueError):
         normalize_ohlcv(pd.DataFrame({"date": ["2024-01-01"], "symbol": ["x"]}))
+
+
+# ------------------------------------------------------------------ 审计回归
+def _one_stock_panels(dates, opens, closes, precloses, highs=None, lows=None, pct=None):
+    sym = "600001"
+    idx = pd.DatetimeIndex(dates)
+    raw = {
+        "open": pd.DataFrame({sym: opens}, index=idx),
+        "close": pd.DataFrame({sym: closes}, index=idx),
+        "preclose": pd.DataFrame({sym: precloses}, index=idx),
+        "high": pd.DataFrame({sym: highs if highs is not None else np.maximum(opens, closes)}, index=idx),
+        "low": pd.DataFrame({sym: lows if lows is not None else np.minimum(opens, closes)}, index=idx),
+        "pct_chg": pd.DataFrame({sym: pct if pct is not None else (np.asarray(closes) / np.asarray(precloses) - 1) * 100},
+                                index=idx),
+        "trade_status": pd.DataFrame({sym: 1}, index=idx),
+        "is_st": pd.DataFrame({sym: 0}, index=idx),
+    }
+    adj_close = raw["close"].copy()
+    adj_open = raw["open"].copy()
+    preds = pd.DataFrame(
+        {"pred": 1.0},
+        index=pd.MultiIndex.from_product([idx, [sym]], names=["date", "symbol"]),
+    )
+    return raw, adj_close, adj_open, preds, idx, sym
+
+
+def _run_one_stock(dates, opens, closes, precloses, **kwargs):
+    raw, adj_close, adj_open, preds, idx, sym = _one_stock_panels(
+        dates, opens, closes, precloses, **kwargs)
+    engine = BacktestEngine(ASHARE_CONFIG, top_k=1, rebalance_every=1, initial_cash=100_000, max_weight=1.0)
+    engine.set_adj_open(adj_open)
+    return engine.run(preds, raw, adj_close, idx), idx, sym
+
+
+def test_buy_slippage_symmetry_reduces_nav_when_price_unchanged():
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    opens = [10.0, 10.0, 10.0]
+    closes = [10.0, 10.0, 10.0]
+    precloses = [10.0, 10.0, 10.0]
+    res, idx, _ = _run_one_stock(dates, opens, closes, precloses)
+    buys = res.trades[res.trades.side == "BUY"]
+    assert len(buys) == 1
+    qty = float(buys.iloc[0].shares)
+    slipped_notional = float(buys.iloc[0].notional)
+    commission = float(buys.iloc[0].commission)
+    slip_cost = qty * 10.0 * ASHARE_CONFIG.slippage
+    assert slipped_notional == pytest.approx(qty * 10.0 * (1.0 + ASHARE_CONFIG.slippage))
+    nav = float(res.daily["nav"].iloc[0])
+    expected_nav = 1.0 - (slip_cost + commission) / 100_000.0
+    commission_only_nav = 1.0 - commission / 100_000.0
+    assert nav == pytest.approx(expected_nav, rel=0, abs=1e-12)
+    assert nav < commission_only_nav - 1e-12
+    # 持仓市值按不含滑点开盘价记账
+    assert float(res.daily["market_value"].iloc[0]) == pytest.approx(qty * 10.0)
+
+
+def test_buy_day_mark_to_market_excludes_overnight_gap():
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    # 信号日收盘 10，执行日高开到 10.8（未触及 10% 涨停），收盘 11.34（开盘到收盘 +5%）
+    opens = [10.0, 10.8, 11.34]
+    closes = [10.0, 11.34, 11.34]
+    precloses = [10.0, 10.0, 11.34]
+    res, idx, _ = _run_one_stock(dates, opens, closes, precloses)
+    buys = res.trades[res.trades.side == "BUY"]
+    qty = float(buys.iloc[0].shares)
+    commission = float(buys.iloc[0].commission)
+    slip_cost = qty * 10.8 * ASHARE_CONFIG.slippage
+    cash_left = 100_000.0 - qty * 10.8 * (1.0 + ASHARE_CONFIG.slippage) - commission
+    # 收盘市值只反映 open->close：11.34/10.8，而不是 preclose->close：11.34/10.0
+    expected_mv = qty * 10.8 * (11.34 / 10.8)
+    leaked_mv = qty * 10.8 * (11.34 / 10.0)
+    assert float(res.daily["market_value"].iloc[0]) == pytest.approx(expected_mv)
+    assert float(res.daily["market_value"].iloc[0]) != pytest.approx(leaked_mv)
+    expected_equity = cash_left + expected_mv
+    assert float(res.daily["equity"].iloc[0]) == pytest.approx(expected_equity)
+    # 当日盈亏不含 10 -> 10.8 的隔夜跳空
+    overnight_gap_pnl = qty * (10.8 - 10.0)
+    realized = float(res.daily["equity"].iloc[0]) - 100_000.0
+    honest = expected_mv - qty * 10.8 - slip_cost - commission
+    assert realized == pytest.approx(honest)
+    assert realized < overnight_gap_pnl
+
+
+def test_open_limit_ignores_intraday_and_close_fields():
+    engine = BacktestEngine(ASHARE_CONFIG)
+    base = pd.Series({"open": 10.4, "high": 10.6, "low": 10.2, "close": 10.5,
+                      "preclose": 10.0, "pct_chg": 5.0, "is_st": 0})
+    tampered = base.copy()
+    tampered["high"] = 11.0
+    tampered["low"] = 11.0
+    tampered["close"] = 11.0
+    tampered["pct_chg"] = 10.0
+    assert engine._limit_flags("600000", base) == engine._limit_flags("600000", tampered)
+    assert not engine._limit_flags("600000", tampered)["limit_up"]
+
+    open_limit = pd.Series({"open": 11.0, "high": 11.2, "low": 10.7, "close": 10.8,
+                            "preclose": 10.0, "pct_chg": 8.0, "is_st": 0})
+    fake_not_limit_close = open_limit.copy()
+    fake_not_limit_close["high"] = 10.9
+    fake_not_limit_close["low"] = 10.1
+    fake_not_limit_close["close"] = 10.2
+    fake_not_limit_close["pct_chg"] = 2.0
+    assert engine._limit_flags("600000", open_limit)["limit_up"]
+    assert engine._limit_flags("600000", fake_not_limit_close)["limit_up"]
+
+    dates = pd.bdate_range("2024-01-02", periods=3)
+    raw, adj_close, adj_open, preds, idx, sym = _one_stock_panels(
+        dates, [10.0, 10.4, 10.5], [10.0, 10.5, 10.5], [10.0, 10.0, 10.5])
+    engine_bt = BacktestEngine(ASHARE_CONFIG, top_k=1, rebalance_every=1, initial_cash=100_000, max_weight=1.0)
+    engine_bt.set_adj_open(adj_open)
+    base_res = engine_bt.run(preds, raw, adj_close, idx)
+    raw2 = {k: v.copy() for k, v in raw.items()}
+    d = dates[1]
+    raw2["high"].at[d, sym] = 11.0
+    raw2["low"].at[d, sym] = 11.0
+    raw2["close"].at[d, sym] = 11.0
+    raw2["pct_chg"].at[d, sym] = 10.0
+    tampered_res = engine_bt.run(preds, raw2, adj_close, idx)
+    assert set(base_res.trades.symbol) == set(tampered_res.trades.symbol)
+    assert len(base_res.trades) == len(tampered_res.trades)
+    assert base_res.trades.iloc[0].side == "BUY"
+
+
+def test_first_day_pnl_included_against_initial_nav():
+    dates = pd.bdate_range("2024-01-02", periods=4)
+    opens = [10.0, 10.0, 10.0, 10.0]
+    closes = [10.0, 10.0, 10.0, 10.0]
+    precloses = [10.0, 10.0, 10.0, 10.0]
+    res, idx, _ = _run_one_stock(dates, opens, closes, precloses)
+    nav = res.daily["nav"]
+    stats = performance_stats(nav)
+    assert stats["total_return"] == pytest.approx(float(nav.iloc[-1] / 1.0 - 1.0))
+    assert stats["total_return"] < 0.0
+    assert stats["n_days"] == len(nav)
+    # 漏算首日时 total = last/first - 1，价格不变时会接近 0，必须严格更小
+    leaked_total = float(nav.iloc[-1] / nav.iloc[0] - 1.0) if len(nav) > 1 else 0.0
+    assert stats["total_return"] < leaked_total - 1e-12 or (
+        len(nav) == 1 and stats["total_return"] == pytest.approx(float(nav.iloc[0] - 1.0))
+    )
+    assert stats["max_drawdown"] == pytest.approx(min(0.0, float(nav.min() / 1.0 - 1.0)))
+    # 单日净值也必须以 1.0 为基准
+    one = pd.Series([0.991], index=dates[:1])
+    one_stats = performance_stats(one)
+    assert one_stats["total_return"] == pytest.approx(-0.009)
+    assert one_stats["max_drawdown"] == pytest.approx(-0.009)
+    assert one_stats["n_days"] == 1
+
+    bench = pd.Series([100.0, 101.0, 102.0, 103.0], index=dates)
+    summary = summarize_backtest(res.daily, bench, res.rebalances)
+    assert summary["comparison"]["benchmark_anchor"] == "previous_close"
+    # 回测从 dates[1] 开始，基准锚定 dates[0] 收盘 100
+    assert float(summary["_bench_nav"].iloc[0]) == pytest.approx(101.0 / 100.0)

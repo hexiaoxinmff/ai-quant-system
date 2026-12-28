@@ -35,7 +35,8 @@ def parse_args():
     p.add_argument("--market", default="ashare", choices=["ashare"])
     p.add_argument("--start", default="2023-01-01")
     p.add_argument("--end", default="2026-12-25")
-    p.add_argument("--benchmark", default="000300")
+    p.add_argument("--benchmark", default="H00300",
+                   help="主基准：默认 H00300 沪深300全收益；000300 为不含分红的价格指数")
     p.add_argument("--horizon", type=int, default=20, help="预测/持有周期（交易日），同时作为调仓间隔")
     p.add_argument("--top-k", type=int, default=10)
     p.add_argument("--train-window", type=int, default=360, help="滚动训练窗口（交易日）")
@@ -101,11 +102,50 @@ def main():
     print(f"[1/5] 加载 A 股日线数据：股票池 {args.universe}，计划 {len(symbols)} 只，{args.start} ~ {args.end}")
     adj = adj_provider.get_daily_bars(symbols, args.start, args.end, use_cache=not args.refresh)
     raw_df = raw_provider.get_daily_bars(symbols, args.start, args.end, use_cache=not args.refresh)
-    bench = adj_provider.get_benchmark(args.benchmark, args.start, args.end, use_cache=not args.refresh)
+    # 交易日历以 baostock 沪深300价格指数为准，避免中证全收益接口夹带非交易日
+    price_bench = adj_provider.get_benchmark("000300", args.start, args.end, use_cache=not args.refresh)
+    calendar = pd.DatetimeIndex(sorted(price_bench["date"].unique()))
+    bench_code = str(args.benchmark).upper()
+    bench_kind = "price"
+    bench_note = "沪深300价格指数 000300（不含分红）"
+    bench = price_bench
+    if bench_code in {"H00300", "000300TR", "CSI300TR"}:
+        try:
+            tr_bench = adj_provider.get_benchmark("H00300", args.start, args.end, use_cache=not args.refresh)
+            tr_bench = tr_bench[tr_bench["date"].isin(calendar)].copy()
+            if tr_bench.empty:
+                raise RuntimeError("H00300 与交易日历对齐后为空")
+            bench = tr_bench
+            bench_kind = "total_return"
+            bench_note = "沪深300全收益指数 H00300（含分红再投资），与策略前复权盯市口径对齐"
+        except Exception as exc:  # noqa: BLE001
+            bench = price_bench
+            bench_kind = "price_fallback"
+            bench_note = (
+                "未能稳定拉取 H00300 全收益指数，主基准回退为 000300 价格指数（不含分红）。"
+                f"原因: {exc}。策略持仓按前复权盯市，近似含分红，与该价格指数口径不一致。"
+            )
+            print(f"  [bench] {bench_note}")
+    elif bench_code == "000300":
+        bench = price_bench
+        bench_kind = "price"
+        bench_note = (
+            "主基准为 000300 价格指数（不含分红）。策略持仓按前复权盯市，近似含分红；"
+            "报告同时给出 H00300 全收益对照（若可拉取），避免静默混用口径。"
+        )
+        try:
+            tr_bench = adj_provider.get_benchmark("H00300", args.start, args.end, use_cache=not args.refresh)
+            tr_bench = tr_bench[tr_bench["date"].isin(calendar)].copy()
+            if not tr_bench.empty:
+                bench_note += " H00300 已拉取成功，见对照列。"
+        except Exception as exc:  # noqa: BLE001
+            bench_note += f" H00300 拉取失败: {exc}"
+    else:
+        bench = adj_provider.get_benchmark(args.benchmark, args.start, args.end, use_cache=not args.refresh)
+        bench_note = f"自定义基准 {args.benchmark}"
     sources = sorted(adj_provider.sources_used | raw_provider.sources_used)
     print(f"  数据来源: {sources}")
-
-    calendar = pd.DatetimeIndex(sorted(bench["date"].unique()))
+    print(f"  主基准: {bench_note}")
     loaded = sorted(adj["symbol"].unique())
     industry_map = industry_map.reindex(loaded).fillna("Other")
     n_other = int((industry_map == "Other").sum())
@@ -150,8 +190,11 @@ def main():
 
     print(f"[4/5] A 股组合回测：每 {args.horizon} 个交易日调仓，等权 Top {args.top_k}")
     bench_close = bench.set_index("date")["close"]
+    price_close = price_bench.set_index("date")["close"]
     bt, summary, bench_nav = _run_backtest(
         market, args, wf.predictions, raw_p, adj_p["close"], adj_p["open"], calendar, bench_close)
+    price_summary = summarize_backtest(bt.daily, price_close, bt.rebalances, market.annualization_days)
+    price_nav = price_summary.pop("_bench_nav")
 
     extra_navs = {}
     model_performance = {"Ensemble": summary}
@@ -167,8 +210,12 @@ def main():
             print(f"  {name} 单模型累计收益 {sum_s['strategy']['total_return']:.2%}")
 
     print("[5/5] 导出指标、图表与报告")
+    plot_name = "CSI 300 Total Return (H00300)" if bench_kind == "total_return" else "CSI 300 Price (000300)"
+    extra_navs = dict(extra_navs)
+    if bench_kind == "total_return":
+        extra_navs["CSI 300 Price (000300)"] = price_nav
     plot_equity_curve(bt.daily["nav"], bench_nav, reports / "equity_curve.png",
-                      bench_name="CSI 300", extra_navs=extra_navs)
+                      bench_name=plot_name, extra_navs=extra_navs)
     extra_ric = {}
     if "rank_ic_lgb" in wf.ic_series:
         extra_ric["LightGBM"] = wf.ic_series["rank_ic_lgb"]
@@ -191,10 +238,13 @@ def main():
         "训练目标": "截面超额收益的当日百分位排名" if not args.raw_label else "截面超额收益",
         "标签": f"open(t+1+{args.horizon}) / open(t+1) - 1 的截面超额收益",
         "组合": f"Top {args.top_k} 等权，单票上限 {args.max_weight:.0%}，初始资金 {args.cash:,.0f}",
-        "交易成本": "佣金 0.03%（最低 5 元）双边，卖出印花税 0.05%，滑点 0.1%",
+        "交易成本": "佣金 0.03%（最低 5 元）双边，卖出印花税 0.05%，滑点 0.1%；买入滑点从净值扣除，不计入持仓市值",
+        "基准口径": bench_note,
+        "策略分红口径": "持仓按前复权价格相对变化盯市，近似含分红再投资",
+        "绩效起算": "总收益/回撤/日度统计均相对初始净值 1.0，含首日建仓成本与盈亏；基准锚定回测首日前一交易日收盘",
     }
     write_markdown_report(reports / "report.md", meta, summary, ic_sum, wf.feature_importance,
-                          model_performance=model_performance)
+                          model_performance=model_performance, price_benchmark=price_summary)
 
     bt.daily.to_csv(reports / "daily_nav.csv")
     bt.trades.to_csv(reports / "trades.csv", index=False)
@@ -208,6 +258,7 @@ def main():
     industry_map.to_csv(reports / "industry_map.csv", header=True)
     payload = {"meta": meta, "ic": ic_sum, "performance": summary,
                "model_performance": {k: v.get("strategy", v) for k, v in model_performance.items()},
+               "benchmark_price_index": price_summary["benchmark"],
                "top_features": wf.feature_importance.head(10).to_dict()}
     (reports / "metrics.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str),
                                           encoding="utf-8")
@@ -232,7 +283,8 @@ def main():
     print("Top 5 重要因子: " + ", ".join(f"{k}({v:.3f})" for k, v in wf.feature_importance.head(5).items()))
     print("\n================ 回测绩效 ================")
     print(f"回测区间: {bt.daily.index[0].date()} ~ {bt.daily.index[-1].date()}  ({s['n_days']} 个交易日)")
-    print(f"{'指标':<16}{'融合策略':>12}{'沪深300':>12}")
+    bench_col = "300全收益" if bench_kind == "total_return" else "沪深300"
+    print(f"{'指标':<16}{'融合策略':>12}{bench_col:>12}")
     rows = [("累计收益率", "total_return", pct), ("年化收益率", "annual_return", pct),
             ("年化波动率", "annual_volatility", pct), ("夏普比率", "sharpe", num),
             ("索提诺比率", "sortino", num), ("最大回撤", "max_drawdown", pct),
@@ -240,6 +292,11 @@ def main():
     for name, key, f in rows:
         print(f"{name:<16}{f(s[key]):>12}{f(b[key]):>12}")
     print(f"相对基准累计超额: {pct(c['excess_total_return'])}   年化超额: {pct(c['excess_annual_return'])}")
+    print(f"基准口径: {bench_note}")
+    if bench_kind == "total_return":
+        pb = price_summary["benchmark"]
+        print(f"对照 000300 价格指数累计收益: {pct(pb['total_return'])}   "
+              f"（不含分红，不与策略前复权口径直接混比）")
     print(f"调仓周期胜率: {pct(s['rebalance_win_rate'])} ({s['n_rebalance_periods']} 个周期)   "
           f"跑赢基准比例: {pct(s['rebalance_excess_win_rate'])}")
     print(f"平均单次调仓换手率: {pct(s['avg_turnover'])}   年化换手率: {num(s['annual_turnover'])}")
