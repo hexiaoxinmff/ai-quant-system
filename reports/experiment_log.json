@@ -1,0 +1,65 @@
+{
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-28T16:34:39Z",
+      "mode": "run-holdout",
+      "params": {
+        "market": "ashare",
+        "start": "2018-01-01",
+        "end": "2026-12-25",
+        "benchmark": "H00300",
+        "horizon": 20,
+        "top_k": 10,
+        "train_window": 360,
+        "min_train_days": 120,
+        "max_weight": 0.15,
+        "cash": 1000000.0,
+        "refresh": false,
+        "raw_label": false,
+        "universe": "hs300_pit",
+        "universe_size": 0,
+        "industry_neutralize": true,
+        "ensemble_mode": "equal",
+        "weight_ridge": 0.5,
+        "weight_lgb": 0.5,
+        "cs_norm": "zscore",
+        "skip_single_model_backtest": false,
+        "holdout_start": "2024-01-01",
+        "dev_only": false,
+        "run_holdout": true
+      },
+      "universe_stats": {
+        "n_snapshots": 143,
+        "snapshot_start": "2018-01-01",
+        "snapshot_end": "2026-12-21",
+        "n_union_symbols": 593,
+        "n_latest_members": 300,
+        "n_removed_later": 293,
+        "n_first_snapshot_members": 300
+      },
+      "sources": [
+        "akshare_csindex (本地缓存)",
+        "baostock (本地缓存)",
+        "hs300_pit (本地缓存)",
+        "industry (本地缓存)"
+      ],
+      "dev": {
+        "start": "2018-08-21",
+        "end": "2023-12-29",
+        "strategy_total_return": -0.2422557135813933,
+        "benchmark_total_return": 0.17380631450525885,
+        "excess_total_return": -0.35445543523252887,
+        "rank_ic_mean": 0.04815576661970119
+      },
+      "holdout": {
+        "start": "2024-01-02",
+        "end": "2026-12-25",
+        "strategy_total_return": -0.10083964060203454,
+        "benchmark_total_return": 0.23386795971652363,
+        "excess_total_return": -0.27126695176966586,
+        "rank_ic_mean": 0.029739665910606183
+      }
+    }
+  ],
+  "n_holdout_runs": 1
+}

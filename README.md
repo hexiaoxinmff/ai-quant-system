@@ -11,7 +11,7 @@
 | 线 | 位置 | 一句话 | 状态 |
 |---|---|---|---|
 | ETF 择时轮动（基线线） | `strategies/etf_rotation/` | 5 只 ETF 周频 60 日动量 + 均线过滤，持有前 2 | 回测闭环完成：样本外 2024-2026 +32.42%（沪深300 +15.25%），全区间最大回撤 -47.60%。报告见 `strategies/etf_rotation/reports/回测报告.md`，过程见 `strategies/etf_rotation/实验日志.md` |
-| ML 因子预测（研究线） | 仓库根目录（`data/`、`factors/`、`models/`、`backtest/`、`evaluation/`、`run_prototype.py`） | A 股量价因子 + 行业中性化 + Walk-Forward Ridge/LightGBM 融合预测，Top10 调仓 | 原型阶段。2026-12-28 代码审计（对象 commit `1c44b9e`）见 `docs/audit-2026-12-28.md`。买入滑点入账、开盘涨跌停前视、首日盈亏漏计、基准分红口径已修复；历史时点沪深 300 成分股与 Dev/Hold-out 封存纪律已接入。回测数字仍不能当策略有效证据 |
+| ML 因子预测（研究线） | 仓库根目录（`data/`、`factors/`、`models/`、`backtest/`、`evaluation/`、`run_prototype.py`） | A 股量价因子 + 行业中性化 + Walk-Forward Ridge/LightGBM 融合预测，Top10 调仓 | 原型阶段。PIT 沪深 300（143 期快照 / 593 只联合池 / 293 只后期调出）+ 2018-2026 拉长样本后，冻结参数下 Dev（2018-08-21~2023-12-29）相对 H00300 累计超额 -35.45%，Hold-out（2024-01-02~2026-12-25）累计 -10.08%、相对 H00300 超额 -27.13%。详见 `reports/report.md`。回测数字仍不能当策略有效证据 |
 
 ## 验证纪律与口径差异（读结果前先看）
 
@@ -135,6 +135,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt   
 - 日常调参使用 `--dev-only`（未指定 `--run-holdout` 时也按该模式运行）：回测与评估严格截止在 `holdout_start` 之前，不输出 Hold-out 成绩。
 - `--run-holdout` 才执行一次冻结参数的 Dev + Hold-out 分期评估。报告与图表分别给出两期相对 `H00300` 的绩效和 Rank IC，并附 `000300` 价格指数对照；净值图用竖向虚线标出 Hold-out Start。
 - 每次 Hold-out 运行的参数、时间、股票池与结果追加写入 `reports/experiment_log.json`，尝试次数可审计。本次升级不根据 Hold-out 表现改因子、超参或调仓周期。
+- 当前冻结参数 PIT 结果（未调参）：Dev 期 Ensemble Rank IC 0.048，策略累计 -24.23%，H00300 +17.38%；Hold-out 期 Rank IC 0.030，策略累计 -10.08%，H00300 +23.39%。同期 000300 价格指数 Dev +5.02%、Hold-out +13.75%，仅作对照。
 
 ## 回测记账与绩效口径
 
