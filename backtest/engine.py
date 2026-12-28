@@ -4,10 +4,12 @@
 交易规则由 MarketConfig 决定：
 - T+1：当日买入的股份当日不可卖出（记录买入日）；
 - 最小交易单位：买入按 lot_size 向下取整；清仓时允许卖出零股；
-- 一字涨停不可买入、一字跌停不可卖出；停牌不可交易；
-- 成本：双边佣金（含最低佣金）、卖出印花税、滑点；
+- 开盘涨停不可买入、开盘跌停不可卖出（仅用当日开盘价与前收盘，禁止使用当日 high/low/close/pct_chg）；
+- 停牌不可交易；
+- 成本：双边佣金（含最低佣金）、卖出印花税、滑点；买入滑点计入现金支出，但不计入持仓市值；
 - 单票权重上限。
-估值：持仓按前复权收盘价的相对变化进行盯市（近似含分红），成交金额按不复权真实价格计算。
+估值：持仓按前复权价格的相对变化进行盯市（近似含分红），成交金额按不复权真实价格计算。
+开盘买入的仓位在买入当日只按开盘→收盘涨跌幅盯市，不把前收→开盘的隔夜跳空计入新仓。
 """
 from __future__ import annotations
 
@@ -54,18 +56,26 @@ class BacktestEngine:
 
     # ------------------------------------------------------------------ helpers
     def _limit_flags(self, symbol: str, raw_row: pd.Series) -> Dict[str, bool]:
-        """判断一字涨停/一字跌停。使用不复权价格与交易所口径的涨跌幅。"""
+        """开盘时刻涨跌停判定。
+
+        成交发生在开盘，因此只能使用开盘时已知信息：当日 open 与前一日收盘 preclose。
+        禁止读取当日 high / low / close / pct_chg 等盘后字段。
+        判定：open >= preclose * (1 + lim) - tol 视为开盘涨停不可买；
+              open <= preclose * (1 - lim) + tol 视为开盘跌停不可卖。
+        """
         lim = self.market.limit_for(symbol, bool(raw_row.get("is_st", 0)))
         if lim is None:
             return {"limit_up": False, "limit_down": False}
-        hi, lo = raw_row.get("high"), raw_row.get("low")
-        one_line = pd.notna(hi) and pd.notna(lo) and abs(hi - lo) < 1e-6 * max(abs(hi), 1.0)
-        pct = raw_row.get("pct_chg")
-        if pd.isna(pct):
-            pre = raw_row.get("preclose")
-            pct = (raw_row["close"] / pre - 1.0) * 100 if pd.notna(pre) and pre > 0 else 0.0
-        thr = lim * 100 - 0.6  # 容忍价格四舍五入
-        return {"limit_up": bool(one_line and pct >= thr), "limit_down": bool(one_line and pct <= -thr)}
+        op, pre = raw_row.get("open"), raw_row.get("preclose")
+        if pd.isna(op) or pd.isna(pre) or float(pre) <= 0 or float(op) <= 0:
+            return {"limit_up": False, "limit_down": False}
+        op, pre = float(op), float(pre)
+        # 半分容忍，覆盖交易所涨跌停价四舍五入到分的误差
+        tol = 0.005
+        return {
+            "limit_up": bool(op >= pre * (1.0 + lim) - tol),
+            "limit_down": bool(op <= pre * (1.0 - lim) + tol),
+        }
 
     def _buy_cost(self, notional: float) -> float:
         return self.market.commission(notional)
@@ -107,22 +117,24 @@ class BacktestEngine:
         holding_rows: List[dict] = []
         prev_adj: Dict[str, float] = {}
 
-        raw_open, raw_close = raw["open"], raw["close"]
-
         for day in sim_days:
-            # 1) 开盘前：隔夜估值（用当日开盘相对昨日的变化近似，简化为先按前收盘估值，成交在开盘）
-            # 这里将持仓从昨日收盘价过渡到今日开盘价：用前复权开盘/前复权前收盘比例。由调用方提供 adj_open。
+            # 1) 开盘：仅对隔夜已持有的仓位计入前收→开盘跳空；随后按开盘价成交。
             traded_notional = 0.0
+            bought_today = set()
             if day in exec_map:
                 sig = exec_map[day]
-                # 隔夜跳空：持仓市值按 adj_open/adj_prev_close 调整
                 for sym, p in positions.items():
                     ao = self._adj_open.at[day, sym] if sym in self._adj_open.columns else np.nan
                     pc = prev_adj.get(sym, np.nan)
                     if pd.notna(ao) and pd.notna(pc) and pc > 0:
                         p.value *= ao / pc
+                held_before = set(positions)
                 cash, traded_notional, n_trades = self._rebalance(
                     day, sig, predictions, positions, cash, raw, trades)
+                bought_today = {t["symbol"] for t in trades if t["date"] == day and t["side"] == "BUY"}
+                # 新开仓没有隔夜持仓，收盘盯市必须以当日开盘为基准
+                new_opens = set(positions) - held_before
+                bought_today |= new_opens
                 equity_open = cash + sum(p.value for p in positions.values())
                 rebal_rows.append({
                     "exec_date": day, "signal_date": sig,
@@ -132,11 +144,11 @@ class BacktestEngine:
                     "equity_open": equity_open,
                 })
 
-            # 2) 收盘盯市：持仓市值按前复权收盘相对参考价变化
+            # 2) 收盘盯市：调仓日（含当日新买入）按开盘→收盘；其余交易日按前收→收盘。
             for sym, p in positions.items():
                 ac = adj_close.at[day, sym] if sym in adj_close.columns else np.nan
-                if day in exec_map:
-                    ref = self._adj_open.at[day, sym]
+                if day in exec_map or p.last_buy_date == day or sym in bought_today:
+                    ref = self._adj_open.at[day, sym] if sym in self._adj_open.columns else np.nan
                 else:
                     ref = prev_adj.get(sym, np.nan)
                 if pd.notna(ac) and pd.notna(ref) and ref > 0:
@@ -261,7 +273,8 @@ class BacktestEngine:
             need = target_value - held_val
             if need <= target_value * 0.1:
                 continue
-            px = float(r["open"]) * (1.0 + m.slippage)
+            market_px = float(r["open"])
+            px = market_px * (1.0 + m.slippage)
             budget = min(need, cash)
             qty = m.round_lot(budget / px)
             # 确保现金足以支付佣金
@@ -279,8 +292,9 @@ class BacktestEngine:
                 p = Position()
                 positions[sym] = p
             p.shares += qty
-            # 新买入部分以成交金额（不含费用）计入市值，费用直接从现金扣除
-            p.value += notional
+            # 现金按含滑点成交价扣除；持仓市值按不含滑点的开盘基准价记账，
+            # 使买入滑点 qty * open * slippage 立即从组合净值中扣除。
+            p.value += qty * market_px
             p.last_buy_date = day
             trades.append({"date": day, "symbol": sym, "side": "BUY", "price": px, "shares": qty,
                            "notional": notional, "commission": cost, "stamp_tax": 0.0, "cost": cost})

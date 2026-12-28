@@ -3,7 +3,8 @@
 价格口径：
 - 因子与标签使用前复权价格（adjustflag=2），保证收益率连续；
 - 回测成交使用不复权真实价格（adjustflag=3），使 100 股一手与最低 5 元佣金符合真实情况；
-- 持仓估值使用前复权收盘价，近似包含分红再投资的总收益。
+- 持仓估值使用前复权收盘价，近似包含分红再投资的总收益；
+- 默认基准为沪深 300 全收益指数 H00300（akshare 中证接口）；000300 为不含分红的价格指数。
 绝不使用伪造/模拟数据：所有数据源失败时直接抛出异常。
 """
 from __future__ import annotations
@@ -158,14 +159,117 @@ class AShareDataProvider(BaseDataProvider):
         out = normalize_ohlcv(pd.concat(frames, ignore_index=True))
         return out
 
-    def get_benchmark(self, symbol: str = "000300", start: str = "2023-01-01", end: str = "2026-12-25",
+    def get_benchmark(self, symbol: str = "H00300", start: str = "2023-01-01", end: str = "2026-12-25",
                       use_cache: bool = True) -> pd.DataFrame:
+        code = to_plain_code(symbol).upper()
+        if code in {"H00300", "000300TR", "CSI300TR"}:
+            return self.get_total_return_benchmark("H00300", start, end, use_cache=use_cache)
         bs_session = _BaoStockSession()
         try:
             df = self._load_symbol(to_plain_code(symbol), start, end, use_cache, bs_session, is_index=True)
         finally:
             bs_session.close()
         return normalize_ohlcv(df)
+
+    def get_total_return_benchmark(self, symbol: str = "H00300", start: str = "2023-01-01",
+                                   end: str = "2026-12-25", use_cache: bool = True) -> pd.DataFrame:
+        """拉取沪深 300 全收益指数。baostock 不提供 H 开头全收益代码，主源为 akshare 中证指数接口。"""
+        code = to_plain_code(symbol).upper()
+        path = self.cache_dir / f"ashare_index_{code}_tr.parquet"
+        start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+        if use_cache and path.exists():
+            cached = pd.read_parquet(path)
+            cached["date"] = pd.to_datetime(cached["date"])
+            if (cached["date"].min() <= start_ts + pd.Timedelta(days=10)
+                    and cached["date"].max() >= end_ts - pd.Timedelta(days=5)):
+                src_file = path.with_suffix(".source")
+                src = src_file.read_text().strip() if src_file.exists() else "unknown"
+                self.sources_used.add(f"{src} (本地缓存)")
+                out = cached[(cached["date"] >= start_ts) & (cached["date"] <= end_ts)]
+                return normalize_ohlcv(out)
+
+        errors = []
+        df: Optional[pd.DataFrame] = None
+        source_name = None
+        for name, fn in (("akshare_csindex", self._fetch_csindex_total_return),
+                         ("baostock", self._fetch_baostock_total_return)):
+            try:
+                df = fn(code, start, end)
+                if df is not None and len(df) > 0:
+                    source_name = name
+                    self.sources_used.add(name)
+                    break
+                errors.append(f"{name}: 返回空数据")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{name}: {exc!r}")
+                df = None
+        if df is None or len(df) == 0:
+            raise DataSourceError(
+                f"{code} 全收益指数不可用: " + " | ".join(errors)
+                + "。baostock 仅提供 sh.000300 价格指数，不提供 H00300。"
+            )
+        df.to_parquet(path, index=False)
+        path.with_suffix(".source").write_text(source_name or "unknown")
+        out = df[(df["date"] >= start_ts) & (df["date"] <= end_ts)]
+        return normalize_ohlcv(out)
+
+    def _fetch_csindex_total_return(self, code: str, start: str, end: str) -> pd.DataFrame:
+        import akshare as ak
+
+        raw = ak.index_hist_csindex(symbol=code, start_date=start.replace("-", ""),
+                                    end_date=end.replace("-", ""))
+        if raw is None or raw.empty:
+            return pd.DataFrame()
+        df = raw.rename(columns={"日期": "date", "开盘": "open", "最高": "high", "最低": "low",
+                                 "收盘": "close", "成交量": "volume", "成交金额": "amount",
+                                 "涨跌幅": "pct_chg"})
+        df["date"] = pd.to_datetime(df["date"])
+        df["symbol"] = code
+        for col in ["open", "high", "low", "close", "volume", "amount", "pct_chg"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        # 中证接口偶发把非交易日写成与下一交易日相同的点位；开盘价近期可能缺失
+        df["open"] = df["open"].fillna(df["close"])
+        df["high"] = df["high"].fillna(df["close"])
+        df["low"] = df["low"].fillna(df["close"])
+        df["volume"] = df["volume"].fillna(0.0) if "volume" in df.columns else 0.0
+        df["amount"] = df["amount"].fillna(0.0) if "amount" in df.columns else 0.0
+        df = df.dropna(subset=["close"])
+        keep = [c for c in ["date", "symbol", "open", "high", "low", "close", "volume", "amount", "pct_chg"]
+                if c in df.columns]
+        return df[keep]
+
+    def _fetch_baostock_total_return(self, code: str, start: str, end: str) -> pd.DataFrame:
+        session = _BaoStockSession()
+        try:
+            dummy = session  # 保持登录/登出对称
+            bs = dummy.get()
+            # baostock 指数代码必须是 sh./sz. + 6 位；H00300 会直接失败或返回空
+            bs_code = f"sh.{code}" if not code.lower().startswith(("sh.", "sz.")) else code
+            rs = bs.query_history_k_data_plus(
+                bs_code, "date,code,open,high,low,close,volume,amount,pctChg",
+                start_date=start, end_date=end, frequency="d",
+            )
+            if rs.error_code != "0":
+                raise DataSourceError(f"baostock error {rs.error_code}: {rs.error_msg}")
+            rows = []
+            while rs.next():
+                rows.append(rs.get_row_data())
+            df = pd.DataFrame(rows, columns=rs.fields)
+            if df.empty:
+                raise DataSourceError(
+                    f"baostock 无法提供全收益指数 {code}（查询 {bs_code} 返回空）。"
+                    "官方指数列表仅包含 sh.000300 等价格指数。"
+                )
+            df = df.rename(columns={"pctChg": "pct_chg"})
+            df["symbol"] = code
+            df["date"] = pd.to_datetime(df["date"])
+            for col in ["open", "high", "low", "close", "volume", "amount", "pct_chg"]:
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+            return df.drop(columns=["code"], errors="ignore")
+        finally:
+            session.close()
 
     def _fetch_hs300(self, asof: Optional[str] = None) -> pd.DataFrame:
         session = _BaoStockSession()
@@ -309,7 +413,10 @@ class AShareDataProvider(BaseDataProvider):
 
         s, e = start.replace("-", ""), end.replace("-", "")
         if is_index:
-            raw = ak.index_zh_a_hist(symbol=code, period="daily", start_date=s, end_date=e)
+            fn = getattr(ak, "index_zh_a_hist", None) or getattr(ak, "index_zh_hist_em", None)
+            if fn is None:
+                raise DataSourceError("akshare 缺少指数历史接口 index_zh_a_hist / index_zh_hist_em")
+            raw = fn(symbol=code, period="daily", start_date=s, end_date=e)
         else:
             fn = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist")
             raw = fn(symbol=code, period="daily", start_date=s, end_date=e,
