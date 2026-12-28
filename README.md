@@ -1,4 +1,27 @@
-# AI 量化交易系统（A 股 · 机器学习因子预测）
+# AI 量化交易系统
+
+个人量化研究项目：先回测学习、不上真钱。仓库里有两条独立的策略线，
+共用同一套验证纪律（防未来函数、成本算全、样本外封存只验一次、失败尝试留痕），
+但引擎与成本口径暂时各自独立，待 ML 线会计口径修复后再定唯一核心引擎。
+
+## 双策略总览
+
+| 线 | 位置 | 一句话 | 状态 |
+|---|---|---|---|
+| ETF 择时轮动（基线线） | `strategies/etf_rotation/` | 5 只 ETF 周频 60 日动量 + 均线过滤，持有前 2 | 回测闭环完成：样本外 2024-2026 +32.42%（沪深300 +15.25%），全区间最大回撤 -47.60%。报告见 `strategies/etf_rotation/reports/回测报告.md`，过程见 `strategies/etf_rotation/实验日志.md` |
+| ML 因子预测（研究线） | 仓库根目录（`data/`、`factors/`、`models/`、`backtest/`、`evaluation/`、`run_prototype.py`） | A 股量价因子 + 行业中性化 + Walk-Forward Ridge/LightGBM 融合预测，Top10 调仓 | 原型阶段。2026-12-28 代码审计（对象 commit `1c44b9e`）结论：防未来函数核心设计成立，但回测数字尚不能当策略有效证据，致命项为赢家股票池幸存者偏差、无真未触碰样本外、买入滑点入账错误。全文见 `docs/audit-2026-12-28.md`；审计后 main 已合并 PR #2（扩展池/中性化/融合），不在审计范围内，问题是否已修复须另行复核 |
+
+## 验证纪律与口径差异（读结果前先看）
+
+- 两条线的收益数字**不可直接横向比较**：标的、区间、成本口径都不同。
+  - ETF 线：佣金万分之 2.5（最低 5 元）、滑点 0.05%、ETF 免印花税；区间 2014-2026，样本外 2024 起封存只验一次（已验，`results/final_done.flag` 防重跑）。
+  - ML 线：佣金 0.03%（最低 5 元）、卖出印花税 0.05%、滑点 0.1%；区间 2023-2026，walk-forward 样本外预测，但设计选择未封存（见审计报告）。
+- 回测赚钱不等于实盘赚钱。上真钱前须过三道门：回测 → 模拟盘（≥3 个月）→ 小资金实盘，当前两条线都在门 1。
+- LLM 不进信号层，只做报告与代码生成辅助。
+
+---
+
+# ML 因子预测线（仓库根目录）
 
 一个干净、模块化的 Python 量化研究框架：真实 A 股日线数据 → 量价因子 → 截面行业中性化 → 严格无未来函数的滚动（Walk-Forward）Ridge + LightGBM 融合预测 → 符合 A 股交易规则的组合回测 → 绩效评估与图表报告。数据层与市场规则层均做了抽象，便于第二阶段扩展加密货币。
 
@@ -27,7 +50,7 @@ ai-quant-system/
 ## 运行
 
 ```bash
-cd /workspace/ai-quant-system
+cd ai-quant-system  # 克隆后的仓库根目录
 uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt   # 首次安装
 .venv/bin/python run_prototype.py            # 默认：hs300 截取 120 只，行业中性化开启，Ridge/LightGBM 等权融合
 .venv/bin/python run_prototype.py --universe legacy --universe-size 41
