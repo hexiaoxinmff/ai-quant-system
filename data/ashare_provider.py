@@ -668,6 +668,15 @@ class _BaoStockSession:
                     sock = getattr(bs_context, "default_socket", None)
                     if sock is not None:
                         sock.settimeout(90)
+                        orig_recv = sock.recv
+
+                        def _recv_or_raise(bufsize, *args, **kwargs):
+                            data = orig_recv(bufsize, *args, **kwargs)
+                            if data == b"":
+                                raise TimeoutError("baostock socket closed")
+                            return data
+
+                        sock.recv = _recv_or_raise
                 except Exception:  # noqa: BLE001
                     pass
                 self._bs = bs
