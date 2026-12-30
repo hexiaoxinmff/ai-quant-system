@@ -158,12 +158,17 @@ def industry_neutralize(values: pd.Series, industry: pd.Series, min_count: int =
 def cross_sectional_preprocess(features: pd.DataFrame, mad_n: float = 5.0,
                                industry: Optional[IndustryMap] = None,
                                neutralize: bool = False,
-                               min_industry_count: int = 2) -> pd.DataFrame:
+                               min_industry_count: int = 2,
+                               universe_mask: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """逐日截面预处理：MAD 去极值 -> （可选）行业中性化 -> Z-Score 标准化 -> 缺失填 0。
 
     每个交易日独立处理，只依赖当日截面与静态/历史已知行业映射，不引入未来信息。
     neutralize=True 且提供 industry 时，在去极值之后按行业去均值。
+    universe_mask 为 date x symbol 的 PIT 在池掩码时，当日不在池股票不参与截面统计。
     """
+    if universe_mask is not None:
+        from data.pit_universe import apply_universe_mask
+        features = apply_universe_mask(features, universe_mask)
     industry_series = _industry_for_index(features.index, industry) if neutralize else None
 
     def _one_day(g: pd.DataFrame) -> pd.DataFrame:

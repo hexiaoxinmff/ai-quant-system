@@ -440,3 +440,175 @@ def test_first_day_pnl_included_against_initial_nav():
     assert summary["comparison"]["benchmark_anchor"] == "previous_close"
     # 回测从 dates[1] 开始，基准锚定 dates[0] 收盘 100
     assert float(summary["_bench_nav"].iloc[0]) == pytest.approx(101.0 / 100.0)
+
+
+# ------------------------------------------------------------------ PIT / Hold-out
+from data.pit_universe import (  # noqa: E402
+    apply_universe_mask,
+    build_pit_universe_mask,
+    members_on_date,
+    pit_universe_stats,
+)
+from evaluation.holdout import (  # noqa: E402
+    append_experiment_log,
+    last_date_before,
+    make_holdout_log_record,
+    split_dev_holdout,
+)
+from models.ml_predictor import WalkForwardPredictor  # noqa: E402
+from run_prototype import resolve_research_mode  # noqa: E402
+
+
+def _pit_snapshots():
+    rows = []
+    # 早期池：A B C；中期调入 D、调出 C；后期再调出 B
+    for d, members in (
+        ("2023-01-03", ["000001", "000002", "000003"]),
+        ("2023-06-12", ["000001", "000002", "000004"]),
+        ("2024-01-02", ["000001", "000004", "000005"]),
+    ):
+        for s in members:
+            rows.append({"snapshot_date": d, "query_date": d, "symbol": s})
+    return pd.DataFrame(rows)
+
+
+def test_pit_mask_excludes_future_joiners_and_tracks_leavers():
+    snaps = _pit_snapshots()
+    calendar = pd.bdate_range("2023-01-03", "2024-01-10")
+    mask = build_pit_universe_mask(calendar, snaps)
+    # 未来才加入的 D 在早期严格排除
+    assert not bool(mask.at[pd.Timestamp("2023-03-01"), "000004"])
+    assert bool(mask.at[pd.Timestamp("2023-06-12"), "000004"])
+    # 早期在池、后期调出：早期包含，后期退出
+    assert bool(mask.at[pd.Timestamp("2023-03-01"), "000003"])
+    assert not bool(mask.at[pd.Timestamp("2023-06-12"), "000003"])
+    assert bool(mask.at[pd.Timestamp("2023-07-03"), "000002"])
+    assert not bool(mask.at[pd.Timestamp("2024-01-02"), "000002"])
+    # 绝不使用未来名单：6 月 12 日前一天仍用 1 月快照
+    assert members_on_date(snaps, "2023-06-09") == ["000001", "000002", "000003"]
+    stats = pit_universe_stats(snaps, latest_symbols=["000001", "000004", "000005"])
+    assert stats["n_snapshots"] == 3
+    assert stats["n_union_symbols"] == 5
+    assert stats["n_removed_later"] == 2
+    assert set(stats["removed_later"]) == {"000002", "000003"}
+
+
+def test_pit_leaver_can_be_sold_on_next_rebalance():
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    syms = ["000001", "000002"]
+    raw = {f: pd.DataFrame(10.0, index=dates, columns=syms)
+           for f in ("open", "high", "low", "close", "preclose")}
+    raw["pct_chg"] = pd.DataFrame(0.0, index=dates, columns=syms)
+    raw["trade_status"] = pd.DataFrame(1, index=dates, columns=syms)
+    raw["is_st"] = pd.DataFrame(0, index=dates, columns=syms)
+    adj_close = raw["close"].copy()
+    adj_open = raw["open"].copy()
+    idx = pd.MultiIndex.from_product([dates, syms], names=["date", "symbol"])
+    # 000002 分数更高，首个信号日会买入；随后被调出指数
+    preds = pd.DataFrame({"pred": [1.0, 2.0] * len(dates)}, index=idx)
+    snaps = pd.DataFrame(
+        [{"snapshot_date": dates[0], "query_date": dates[0], "symbol": s} for s in syms]
+        + [{"snapshot_date": dates[3], "query_date": dates[3], "symbol": "000001"}]
+    )
+    mask = build_pit_universe_mask(dates, snaps, symbols=syms)
+    engine = BacktestEngine(ASHARE_CONFIG, top_k=1, rebalance_every=2, initial_cash=100_000, max_weight=1.0)
+    engine.set_adj_open(adj_open)
+    res = engine.run(preds, raw, adj_close, dates, universe_mask=mask)
+    buys = res.trades[res.trades.side == "BUY"]
+    sells = res.trades[res.trades.side == "SELL"]
+    assert "000002" in set(buys.symbol)
+    # 调出后不得再买入 000002
+    later_buys = buys[buys.date >= dates[4]]
+    assert "000002" not in set(later_buys.symbol)
+    # 已持仓可在后续调仓日卖出
+    assert "000002" in set(sells.symbol)
+
+
+def test_cross_section_and_predictions_ignore_out_of_universe_names():
+    panels = _synthetic_panels(n_days=180, n_syms=8, seed=11)
+    feats = stack_factors(compute_factors(panels))
+    close_long = panels["close"].stack(future_stack=True)
+    close_long.index.names = ["date", "symbol"]
+    feats = feats.loc[close_long.reindex(feats.index).notna()]
+    feats = feats[feats.isna().mean(axis=1) <= 0.5]
+    calendar = panels["close"].index
+    symbols = list(panels["close"].columns)
+    snaps = pd.DataFrame(
+        [{"snapshot_date": calendar[0], "query_date": calendar[0], "symbol": s} for s in symbols[:-2]]
+    )
+    mask = build_pit_universe_mask(calendar, snaps, symbols=symbols)
+    base = cross_sectional_preprocess(feats, universe_mask=mask)
+    assert set(base.index.get_level_values("symbol").unique()) == set(symbols[:-2])
+
+    pert = feats.copy()
+    out_names = pert.index.get_level_values("symbol").isin(symbols[-2:])
+    pert.loc[out_names] = pert.loc[out_names] * 9.0 + 3.0
+    changed = cross_sectional_preprocess(pert, universe_mask=mask)
+    pd.testing.assert_frame_equal(base, changed)
+
+    labels = make_labels(panels["open"], 5, excess=True, universe_mask=mask)
+    labels_pert = labels.copy()
+    # 标签截面均值也不应被池外股票影响：直接改开盘价后面再比预测
+    predictor = WalkForwardPredictor(horizon=5, train_window=50, retrain_every=5, min_train_days=40)
+    wf = predictor.run(base, labels, calendar, verbose=False)
+    panels2 = {k: v.copy() for k, v in panels.items()}
+    for field in panels2:
+        panels2[field][symbols[-2:]] = panels2[field][symbols[-2:]] * 1.8 + 2.0
+    feats2 = stack_factors(compute_factors(panels2))
+    close2 = panels2["close"].stack(future_stack=True)
+    close2.index.names = ["date", "symbol"]
+    feats2 = feats2.loc[close2.reindex(feats2.index).notna()]
+    feats2 = feats2[feats2.isna().mean(axis=1) <= 0.5]
+    features2 = cross_sectional_preprocess(feats2, universe_mask=mask)
+    labels2 = make_labels(panels2["open"], 5, excess=True, universe_mask=mask)
+    wf2 = predictor.run(features2, labels2, calendar, verbose=False)
+    common = wf.predictions.index.intersection(wf2.predictions.index)
+    pd.testing.assert_series_equal(wf.predictions.loc[common, "pred"], wf2.predictions.loc[common, "pred"],
+                                   check_names=False, rtol=1e-10, atol=1e-10)
+
+
+def test_dev_only_cutoff_and_holdout_log(tmp_path):
+    calendar = pd.bdate_range("2023-01-03", "2024-03-29")
+    holdout_start = "2024-01-01"
+    dev_end = last_date_before(calendar, holdout_start)
+    assert dev_end < pd.Timestamp(holdout_start)
+    assert (calendar[calendar <= dev_end] < pd.Timestamp(holdout_start)).all()
+
+    class Args:
+        dev_only = True
+        run_holdout = False
+    assert resolve_research_mode(Args()) == "dev-only"
+    Args.dev_only = False
+    Args.run_holdout = True
+    assert resolve_research_mode(Args()) == "run-holdout"
+    Args.dev_only = True
+    with pytest.raises(ValueError):
+        resolve_research_mode(Args())
+
+    nav = pd.Series(np.linspace(1.0, 1.2, len(calendar)), index=calendar)
+    daily = pd.DataFrame({"nav": nav, "equity": nav * 1_000_000, "cash": 0.0,
+                          "n_holdings": 1, "market_value": nav * 1_000_000})
+    bench = pd.Series(np.linspace(100, 110, len(calendar)), index=calendar)
+    rebalances = pd.DataFrame({"turnover": 0.1}, index=calendar[::20])
+    ic = pd.DataFrame({
+        "ic": 0.01, "rank_ic": 0.02,
+        "ic_lgb": 0.0, "rank_ic_lgb": 0.01,
+        "ic_ridge": 0.02, "rank_ic_ridge": 0.03,
+    }, index=calendar[60:])
+    periods = split_dev_holdout(daily, ic, bench, rebalances, holdout_start)
+    assert periods["dev"]["end"] == str(dev_end.date())
+    assert pd.Timestamp(periods["holdout"]["start"]) >= pd.Timestamp(holdout_start)
+    assert periods["dev"]["ic"]["n_ic_days"] == int((ic.index < pd.Timestamp(holdout_start)).sum())
+    assert periods["holdout"]["ic"]["n_ic_days"] == int((ic.index >= pd.Timestamp(holdout_start)).sum())
+
+    log_path = tmp_path / "experiment_log.json"
+    rec = make_holdout_log_record({"universe": "hs300_pit", "horizon": 20},
+                                  {"n_snapshots": 3, "n_union_symbols": 5, "n_removed_later": 2},
+                                  periods)
+    append_experiment_log(log_path, rec)
+    append_experiment_log(log_path, rec)
+    payload = __import__("json").loads(log_path.read_text())
+    assert payload["n_holdout_runs"] == 2
+    assert payload["runs"][0]["params"]["universe"] == "hs300_pit"
+    assert "holdout" in payload["runs"][0]
+    assert payload["runs"][0]["holdout"]["rank_ic_mean"] == pytest.approx(0.02)

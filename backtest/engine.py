@@ -90,8 +90,16 @@ class BacktestEngine:
         raw: Dict[str, pd.DataFrame],
         adj_close: pd.DataFrame,
         calendar: pd.DatetimeIndex,
+        universe_mask: Optional[pd.DataFrame] = None,
     ) -> BacktestResult:
-        """predictions: index=(date, symbol) 含 'pred'；raw: 不复权宽表字典；adj_close: 前复权收盘宽表。"""
+        """predictions: index=(date, symbol) 含 'pred'；raw: 不复权宽表字典；adj_close: 前复权收盘宽表。
+
+        universe_mask: 可选 PIT 在池掩码。信号日不在池的股票不得进入买入候选；
+        已持有但被调出的股票仍可在调仓日卖出。
+        """
+        if universe_mask is not None:
+            from data.pit_universe import filter_predictions_by_mask
+            predictions = filter_predictions_by_mask(predictions, universe_mask)
         cal = pd.DatetimeIndex(calendar)
         signal_dates = pd.DatetimeIndex(sorted(predictions.index.get_level_values("date").unique()))
         signal_dates = signal_dates[signal_dates.isin(cal)]

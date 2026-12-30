@@ -33,8 +33,12 @@ def forward_open_return(open_panel: pd.DataFrame, horizon: int) -> pd.DataFrame:
     return exit_ / entry - 1.0
 
 
-def make_labels(open_panel: pd.DataFrame, horizon: int, excess: bool = True) -> pd.Series:
+def make_labels(open_panel: pd.DataFrame, horizon: int, excess: bool = True,
+                universe_mask: Optional[pd.DataFrame] = None) -> pd.Series:
     fwd = forward_open_return(open_panel, horizon)
+    if universe_mask is not None:
+        aligned = universe_mask.reindex(index=fwd.index, columns=fwd.columns).fillna(False).astype(bool)
+        fwd = fwd.where(aligned)
     if excess:
         fwd = fwd.sub(fwd.mean(axis=1), axis=0)
     lab = fwd.stack(future_stack=True)
