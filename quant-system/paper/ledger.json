@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "strategy": {
+    "pool": {
+      "159915": {
+        "limit_pct": 0.2,
+        "name": "易方达创业板ETF"
+      },
+      "510300": {
+        "limit_pct": 0.1,
+        "name": "华泰柏瑞沪深300ETF"
+      },
+      "510500": {
+        "limit_pct": 0.1,
+        "name": "南方中证500ETF"
+      },
+      "510880": {
+        "limit_pct": 0.1,
+        "name": "华泰柏瑞上证红利ETF"
+      },
+      "518880": {
+        "limit_pct": 0.1,
+        "name": "华安黄金ETF"
+      }
+    },
+    "lookback_days": 60,
+    "ma_days": 60,
+    "hold_top_n": 2,
+    "rebalance": "weekly_last_trading_day_signal_next_day_open_execute",
+    "price_basis": "sina_hfq_fixed（后复权修复版，与回测一致；份额为模拟份额）"
+  },
+  "costs": {
+    "commission_min_yuan": 5.0,
+    "commission_rate": 0.00025,
+    "slippage_pct": 0.0005,
+    "stamp_duty_rate": 0.0,
+    "transfer_fee_rate": 0.0
+  },
+  "lot_size": 100,
+  "start_date": "2026-12-28",
+  "initial_cash": 100000.0,
+  "cash": 100000.0,
+  "holdings": {
+    "159915": {
+      "shares": 0,
+      "buy_date": null
+    },
+    "510300": {
+      "shares": 0,
+      "buy_date": null
+    },
+    "510500": {
+      "shares": 0,
+      "buy_date": null
+    },
+    "510880": {
+      "shares": 0,
+      "buy_date": null
+    },
+    "518880": {
+      "shares": 0,
+      "buy_date": null
+    }
+  },
+  "nav_peak": 100000.0,
+  "last_nav": 100000.0,
+  "last_mark_date": null,
+  "trading_days_elapsed": 0,
+  "gate": {
+    "target_trading_days": 60,
+    "target_date": "2027-03-31",
+    "min_calendar_months": 3,
+    "gate_met_date": null
+  },
+  "circuit_breaker": {
+    "threshold": -0.25,
+    "status": "running",
+    "triggered_date": null,
+    "drawdown_at_trigger": null
+  },
+  "benchmark": {
+    "code": "000300",
+    "name": "沪深300指数",
+    "start_close": null,
+    "start_close_date": null,
+    "last_close": null,
+    "last_weekly_close": null
+  },
+  "last_weekly_nav": 100000.0,
+  "signals": [],
+  "executions": [],
+  "marks": [],
+  "processed": {
+    "signal_dates": [],
+    "execution_dates": [],
+    "mark_dates": []
+  },
+  "events": [
+    {
+      "time": "2026-12-28 14:27:21 CST",
+      "event": "init",
+      "detail": "模拟盘初始化：起始 2026-12-28，假钱 100000 元，熔断线 -25%，过门目标 60 个交易日（2027-03-31）"
+    }
+  ],
+  "last_report": null,
+  "last_report_date": null
+}
